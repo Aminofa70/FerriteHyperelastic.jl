@@ -1,3 +1,16 @@
+# # Fiber-reinforced cube under uniaxial displacement: neo-Hookean matrix with exponential fibers
+#
+# This example stretches a cube of transversely isotropic hyperelastic material. The material is a
+# compressible neo-Hookean matrix reinforced by a single family of fibers with an
+# exponential-power strain energy (the same law as FEBio's `fiber-exp-pow`). The fibers only carry
+# load in tension.
+#
+# A ``10 \times 10 \times 10`` mm cube is meshed with linear hexahedra. Symmetry conditions are
+# applied on three orthogonal faces (bottom, front, left) and a displacement in ``z`` is prescribed
+# on the top face, giving a nominal strain of 50 % in tension (or compression). The nonlinear
+# problem is solved with Newton's method using **FESolvers.jl**, and the result is shown as an
+# interactive animation of the deformed cube coloured by displacement magnitude.
+
 using FerriteHyperelastic
 using FerriteHyperelastic.Comodo
 using FerriteHyperelastic.GLMakie
@@ -12,7 +25,13 @@ using FerriteHyperelastic.FESolvers
 GLMakie.activate!()
 GLMakie.closeall()
 
-## Mesh
+# ## Mesh and boundary sets
+#
+# `hexbox` from Comodo creates a structured hexahedral mesh of the box together with its boundary
+# faces `Fb` and their labels `Cb`. The mesh is converted to a Ferrite grid and the labelled
+# boundary faces are registered as facet sets (label 1 = bottom, 2 = top, 3 = front, 6 = left).
+# The prescribed top displacement is `strainApplied` times the sample size, with its sign set by
+# `loadingOption`.
 sampleSize = 10.0
 pointSpacing = 2.0
 strainApplied = 0.5
@@ -42,7 +61,10 @@ elseif loadingOption == "compression"
     displacement_prescribed = -strainApplied * sampleSize
 end
 
-## Finite Element Values
+# ## Finite element values
+#
+# Trilinear vector-valued Lagrange shape functions on hexahedra with a 2×2×2 Gauss rule. Facet
+# values are created as well but are not needed here, since there are no traction loads.
 function create_values()
     order = 1
     dim = 3
@@ -54,7 +76,12 @@ function create_values()
     return cell_values, facet_values
 end
 
-## Create Degrees of freedom
+# ## Degrees of freedom and boundary conditions
+#
+# A single displacement field ``\mathbf{u}`` is defined. The bottom, front and left faces are
+# symmetry planes (``u_z = 0``, ``u_y = 0`` and ``u_x = 0`` respectively), which removes rigid body
+# motion while allowing free lateral contraction. The top face is moved in ``z`` by
+# ``u_z = t\,u_{\text{presc}}``, so the load is ramped linearly over the pseudo-time ``t \in [0, 1]``.
 function create_dofhandler(grid)
     dh = Ferrite.DofHandler(grid)
     Ferrite.add!(dh, :u, Ferrite.Lagrange{Ferrite.RefHexahedron, 1}()^3)
@@ -77,7 +104,10 @@ function create_bc(dh)
     return ch
 end
 
-## Material definition: Neo-Hookean + Exponential Fiber
+# ## Material model: neo-Hookean matrix with exponential fibers
+#
+# The material stores the Lamé parameters ``\mu, \lambda`` of the matrix, the fiber parameters
+# ``\xi, \alpha, \beta`` and the fiber direction in spherical angles ``\theta, \phi`` (radians).
 struct NeoHookeFiber
     μ::Float64
     λ::Float64
@@ -88,7 +118,13 @@ struct NeoHookeFiber
     ϕ::Float64  # in RADIANS
 end
 
-# Matrix-only strain energy (Neo-Hookean)
+# The matrix is a compressible neo-Hookean material written in terms of the right Cauchy-Green
+# tensor ``\mathbf{C} = \mathbf{F}^T\mathbf{F}``:
+#
+# ```math
+# \Psi_m = \frac{\mu}{2}(I_1 - 3) - \mu\ln J + \frac{\lambda}{2}(\ln J)^2,
+# \qquad I_1 = \mathrm{tr}\,\mathbf{C},\quad J = \sqrt{\det\mathbf{C}} .
+# ```
 function Ψ_matrix(C, mp::NeoHookeFiber)
     μ = mp.μ
     λ = mp.λ
@@ -97,9 +133,17 @@ function Ψ_matrix(C, mp::NeoHookeFiber)
     return μ / 2 * (Ic - 3) - μ * log(J) + λ / 2 * (log(J))^2
 end
 
-# Fiber strain energy only
-# Handles α = 0 limit: Ψ_fib = (ξ/β)(Iₙ - 1)^β
-# Handles α > 0:        Ψ_fib = (ξ/(αβ))(exp[α(Iₙ - 1)^β] - 1)
+# The fiber direction in the reference configuration is
+# ``\mathbf{n}_0 = (\cos\theta\sin\phi,\ \sin\theta\sin\phi,\ \cos\phi)`` and its squared stretch is
+# ``I_n = \mathbf{n}_0\cdot\mathbf{C}\,\mathbf{n}_0``. With ``x = \langle I_n - 1\rangle`` (Macaulay
+# bracket, so fibers resist only stretching) the fiber energy is
+#
+# ```math
+# \Psi_f = \frac{\xi}{\alpha\beta}\left(\exp\left[\alpha x^{\beta}\right] - 1\right),
+# ```
+#
+# which tends to the power law ``\Psi_f = \frac{\xi}{\beta} x^{\beta}`` as ``\alpha \to 0``; that
+# limit is handled explicitly to avoid division by zero.
 function Ψ_fiber(C, mp::NeoHookeFiber)
     n_r = Ferrite.Vec{3}((cos(mp.θ) * sin(mp.ϕ), sin(mp.θ) * sin(mp.ϕ), cos(mp.ϕ)))
     Iₙ = n_r ⋅ (C ⋅ n_r)
@@ -107,19 +151,25 @@ function Ψ_fiber(C, mp::NeoHookeFiber)
     I₀ = sqrt(λ₀)
     x = max(Iₙ - I₀, 0.0)  # tension only (Heaviside built in)
     if mp.α ≈ 0.0
-        # Power law limit: lim α→0 of (ξ/(αβ))(exp(α x^β) - 1) = (ξ/β) x^β
+        ## Power law limit: lim α→0 of (ξ/(αβ))(exp(α x^β) - 1) = (ξ/β) x^β
         return (mp.ξ / mp.β) * x^mp.β
     else
         return (mp.ξ / (mp.α * mp.β)) * (exp(mp.α * x^mp.β) - 1.0)
     end
 end
 
-# Full strain energy
+# The total strain energy is the sum ``\Psi = \Psi_m + \Psi_f``.
 function Ψ(C, mp::NeoHookeFiber)
     return Ψ_matrix(C, mp) + Ψ_fiber(C, mp)
 end
 
-# Constitutive driver
+# The constitutive driver uses automatic differentiation to obtain the second Piola-Kirchhoff stress
+# and the material tangent:
+#
+# ```math
+# \mathbf{S} = 2\frac{\partial\Psi}{\partial\mathbf{C}}, \qquad
+# \frac{\partial\mathbf{S}}{\partial\mathbf{C}} = 2\frac{\partial^2\Psi}{\partial\mathbf{C}^2} .
+# ```
 function constitutive_driver(C, mp::NeoHookeFiber)
     ∂²Ψ∂C², ∂Ψ∂C = Tensors.hessian(y -> Ψ(y, mp), C, :all)
     S = 2.0 * ∂Ψ∂C
@@ -127,6 +177,17 @@ function constitutive_driver(C, mp::NeoHookeFiber)
     return S, ∂S∂C
 end
 
+# ## Element and global assembly
+#
+# At each quadrature point the deformation gradient ``\mathbf{F} = \mathbf{I} + \nabla\mathbf{u}``
+# is formed, and the first Piola-Kirchhoff stress ``\mathbf{P} = \mathbf{F}\mathbf{S}`` and its
+# derivative ``\partial\mathbf{P}/\partial\mathbf{F}`` (geometric part plus the material part
+# pushed through ``\mathbf{F}``) are computed. The element residual and tangent are
+#
+# ```math
+# r_i = \int_{\Omega_0} \nabla\delta\mathbf{u}_i : \mathbf{P}\,\mathrm{d}\Omega, \qquad
+# K_{ij} = \int_{\Omega_0} \nabla\delta\mathbf{u}_i : \frac{\partial\mathbf{P}}{\partial\mathbf{F}} : \nabla\delta\mathbf{u}_j\,\mathrm{d}\Omega .
+# ```
 function assemble_element!(ke, ge, cell, cv, mp, ue)
     reinit!(cv, cell)
     fill!(ke, 0.0)
@@ -157,6 +218,8 @@ function assemble_element!(ke, ge, cell, cv, mp, ue)
     return
 end
 
+# The global routine loops over all cells, extracts the element displacements and assembles the
+# element contributions into the sparse tangent `K` and residual `g`.
 function assemble_global!(K, g, dh, cv, mp, u)
     n = ndofs_per_cell(dh)
     ke = zeros(n, n)
@@ -171,30 +234,39 @@ function assemble_global!(K, g, dh, cv, mp, u)
     return
 end
 
-## Material parameters
+# ## Material parameters
+#
+# The matrix Lamé parameters are computed from Young's modulus ``E`` and Poisson's ratio ``\nu``:
+# ``\mu = E / (2(1+\nu))`` and ``\lambda = E\nu / ((1+\nu)(1-2\nu))``. The fiber direction lies in
+# the ``x``-``z`` plane, at ``\phi`` from the ``z`` axis (the loading direction).
 E_mod = 1.0
 ν = 0.4
 μ = E_mod / (2 * (1 + ν))
 λ = (E_mod * ν) / ((1 + ν) * (1 - 2ν))
 
-# Fiber parameters
+## Fiber parameters
 ξ = 1.0     # fiber stiffness scaling (ξ > 0)
 α = 2.0     # exponential coefficient (α ≥ 0; α=0 gives power law)
 β = 2.0     # power exponent (β ≥ 2; β > 2 for smooth transition)
 θ = deg2rad(0.0)    # FEBio: <theta>0</theta>
 ϕ = deg2rad(45.0)   # FEBio: <phi>90</phi>
 
-
 mp = NeoHookeFiber(μ, λ, ξ, α, β, θ, ϕ)
 
-## Post-processing storage
+# ## Problem definition for FESolvers.jl
+#
+# FESolvers.jl separates the *solver* (time stepping and Newton iterations) from the *problem*
+# (assembly, boundary conditions, storage). The problem type `NeoHookeProblem` bundles
+#
+# - `def`: the model definition (DofHandler, ConstraintHandler, material),
+# - `buf`: the working buffer (cell values, tangent `K`, residual `r`, unknowns `u`, current time),
+# - `post`: storage for the converged solution and time of every step.
 mutable struct NeoHookePost
     solutions::Vector{Vector{Float64}}
     times::Vector{Float64}
 end
 NeoHookePost() = NeoHookePost(Vector{Float64}[], Float64[])
 
-## Problem struct
 struct NeoHookeProblem{PD, PB, PP}
     def::PD
     buf::PB
@@ -231,7 +303,18 @@ end
 
 build_problem(def::NeoHookeModel) = NeoHookeProblem(def, build_buffer(def), NeoHookePost())
 
-## FESolvers interface
+# ### FESolvers interface functions
+#
+# - `getunknowns`, `getresidual`, `getjacobian` give the solver access to ``\mathbf{u}``,
+#   ``\mathbf{r}`` and ``\mathbf{K}``.
+# - `update_to_next_step!` is called at the start of each time step: it updates the Dirichlet
+#   values to the new time and writes them into ``\mathbf{u}``.
+# - `update_problem!` is called by the Newton solver with the increment ``\Delta\mathbf{u}`` (or
+#   `nothing` on the first call of a step). The increment is zeroed at constrained DOFs, added to
+#   ``\mathbf{u}``, and ``\mathbf{K}`` and ``\mathbf{r}`` are reassembled with homogeneous constraints.
+# - `calculate_convergence_measure` returns the residual norm over the free DOFs.
+# - `postprocess!` is called for the initial state and after each converged step, and stores the
+#   solution; `handle_converged!` needs no action here.
 FESolvers.getunknowns(p::NeoHookeProblem) = p.buf.u
 FESolvers.getresidual(p::NeoHookeProblem) = p.buf.r
 FESolvers.getjacobian(p::NeoHookeProblem) = p.buf.K
@@ -261,7 +344,11 @@ end
 
 FESolvers.handle_converged!(::NeoHookeProblem) = nothing
 
-## Build and solve
+# ## Build and solve
+#
+# The `QuasiStaticSolver` combines a full Newton method (direct linear solves with `\`, no line
+# search, tangent updated at every iteration, residual tolerance ``10^{-9}``, at most 30 iterations)
+# with a `FixedTimeStepper` that takes 10 steps of ``\Delta t = 0.1`` from ``t = 0`` to ``t = 1``.
 def = NeoHookeModel()
 problem = build_problem(def)
 
@@ -278,7 +365,10 @@ solver = QuasiStaticSolver(
 )
 solve_problem!(problem, solver)
 
-## Post-processing
+# ## Post-processing
+#
+# For every stored step the displacement field is evaluated at the grid nodes. The function returns
+# the nodal displacement vectors, their magnitudes and the maximum magnitude per step.
 function solution(disp, numSteps)
     UT = Vector{Vector{Point{3, Float64}}}(undef, numSteps)
     UT_mag = Vector{Vector{Float64}}(undef, numSteps)
@@ -307,7 +397,8 @@ UT, UT_mag, ut_mag_max = solution(disp, numSteps)
 
 numInc = length(UT)
 
-# Create displaced mesh per step
+# The deformed nodal coordinates are computed for each step, and the axis limits are taken over
+# all steps so the view stays fixed while scrolling through the load history.
 scale = 1.0
 VT = [V .+ scale .* UT[i] for i in 1:(numSteps)]
 incRange = 0:1:(numInc - 1)
@@ -315,11 +406,13 @@ incRange = 0:1:(numInc - 1)
 min_p = minp([minp(V) for V in VT])
 max_p = maxp([maxp(V) for V in VT])
 
-# === Visualization setup ===
+# ## Visualization
+#
+# The boundary surface of the deformed cube is drawn coloured by displacement magnitude. The
+# slider selects the load step (0 = undeformed) and updates the geometry, colours and title.
 fig_disp = Figure(size = (1000, 600))
 stepStart = 1 # Start at undeformed
 ax3 = AxisGeom(fig_disp[1, 1], title = "Step: $stepStart")
-
 
 xlims!(ax3, min_p[1], max_p[1])
 ylims!(ax3, min_p[2], max_p[2])
@@ -334,14 +427,13 @@ hp = meshplot!(
     colorrange = (0, maximum(ut_mag_max))
 )
 
-
 Colorbar(fig_disp[1, 2], hp.plots[1], label = "Displacement magnitude [mm]")
 
 hSlider = Slider(fig_disp[2, 1], range = incRange, startvalue = stepStart, linewidth = 30)
 
 on(hSlider.value) do stepIndex
     i = stepIndex + 1   # shift to 1-based indexing
-    hp[1] = GeometryBasics.Mesh(VT[i], F)
+    hp[1] = GeometryBasics.Mesh(VT[i], Fb)
     hp.color = UT_mag[i]
     ax3.title = "Step: $stepIndex"
 end

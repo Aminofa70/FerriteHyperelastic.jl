@@ -1,4 +1,9 @@
 [deps]
 Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
 DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
+FerriteHyperelastic = "5f508a8b-5ff6-47da-9b01-2d3825b799d4"
+Literate = "98b081ad-f1c9-55d3-8b20-4c87d4299306"
 LiveServer = "16fef848-5104-11e9-1b77-fb7a48bbb589"
+
+[sources]
+FerriteHyperelastic = {path = ".."}

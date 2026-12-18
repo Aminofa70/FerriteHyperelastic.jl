@@ -1,3 +1,16 @@
+# # Neo-Hookean cube under uniaxial loading with reaction force curves
+#
+# This example compresses (or stretches) a ``10 \times 10 \times 10`` mm cube of compressible
+# neo-Hookean material by prescribing a displacement on its top face, and computes the resulting
+# **reaction force** on that face at every load step.
+#
+# Symmetry conditions on the bottom, front and left faces make the test a homogeneous uniaxial
+# loading of one eighth of a larger specimen. The nonlinear equations are solved with Newton's
+# method using **FESolvers.jl**. After each converged step the internal nodal forces are computed,
+# and summing their ``z``-components over the top-face nodes gives the total reaction force. The
+# final figure shows the deformed cube together with force-time and force-displacement curves,
+# all linked to a step slider.
+
 using FerriteHyperelastic
 using FerriteHyperelastic.Comodo
 using FerriteHyperelastic.GLMakie
@@ -12,7 +25,12 @@ using FerriteHyperelastic.FESolvers
 GLMakie.activate!()
 GLMakie.closeall()
 
-## Mesh
+# ## Mesh and boundary sets
+#
+# `hexbox` creates a structured hexahedral mesh with about `pointSpacing` mm element size, plus
+# its labelled boundary faces. The faces with labels 1 (bottom), 2 (top), 3 (front) and 6 (left)
+# are registered as facet sets on the Ferrite grid. The top-face displacement equals
+# `strainApplied` times the sample size, negative for compression.
 sampleSize = 10.0
 pointSpacing = 2.0
 strainApplied = 0.5 # Equivalent linear strain
@@ -35,7 +53,10 @@ elseif loadingOption == "compression"
     displacement_prescribed = -strainApplied * sampleSize
 end
 
-## Finite Element Values
+# ## Finite element values
+#
+# Trilinear vector-valued Lagrange interpolation on hexahedra with a 2×2×2 Gauss rule. The facet
+# values are created but not used, since the loading is displacement-driven.
 function create_values()
     order = 1
     dim = 3
@@ -47,7 +68,11 @@ function create_values()
     return cell_values, facet_values
 end
 
-## Create Degrees of freedom
+# ## Degrees of freedom and boundary conditions
+#
+# One vector displacement field ``\mathbf{u}`` is defined. The bottom (``u_z = 0``), front
+# (``u_y = 0``) and left (``u_x = 0``) faces are symmetry planes. The top face is moved by
+# ``u_z = t\,u_{\text{presc}}``, ramping the load over the pseudo-time ``t \in [0, 1]``.
 function create_dofhandler(grid)
     dh = Ferrite.DofHandler(grid)
     Ferrite.add!(dh, :u, Ferrite.Lagrange{Ferrite.RefHexahedron, 1}()^3)
@@ -76,6 +101,15 @@ function create_bc(dh)
     return ch
 end
 
+# ## Material model
+#
+# A compressible neo-Hookean material with Lamé parameters ``\mu`` and ``\lambda``, written in terms
+# of the right Cauchy-Green tensor ``\mathbf{C} = \mathbf{F}^T\mathbf{F}``:
+#
+# ```math
+# \Psi(\mathbf{C}) = \frac{\mu}{2}(I_1 - 3) - \mu\ln J + \frac{\lambda}{2}(\ln J)^2,
+# \qquad I_1 = \mathrm{tr}\,\mathbf{C},\quad J = \sqrt{\det\mathbf{C}} .
+# ```
 struct NeoHooke
     μ::Float64
     λ::Float64
@@ -89,6 +123,9 @@ function Ψ(C, mp::NeoHooke)
     return μ / 2 * (Ic - 3) - μ * log(J) + λ / 2 * (log(J))^2
 end
 
+# The second Piola-Kirchhoff stress ``\mathbf{S} = 2\,\partial\Psi/\partial\mathbf{C}`` and the
+# material tangent ``\partial\mathbf{S}/\partial\mathbf{C} = 2\,\partial^2\Psi/\partial\mathbf{C}^2``
+# are computed by automatic differentiation.
 function constitutive_driver(C, mp::NeoHooke)
     ∂²Ψ∂C², ∂Ψ∂C = Tensors.hessian(y -> Ψ(y, mp), C, :all)
     S = 2.0 * ∂Ψ∂C
@@ -96,6 +133,17 @@ function constitutive_driver(C, mp::NeoHooke)
     return S, ∂S∂C
 end
 
+# ## Element and global assembly
+#
+# At each quadrature point, ``\mathbf{F} = \mathbf{I} + \nabla\mathbf{u}`` gives the first
+# Piola-Kirchhoff stress ``\mathbf{P} = \mathbf{F}\mathbf{S}`` and its derivative
+# ``\partial\mathbf{P}/\partial\mathbf{F}`` (geometric plus material stiffness). The element residual
+# and tangent are
+#
+# ```math
+# r_i = \int_{\Omega_0} \nabla\delta\mathbf{u}_i : \mathbf{P}\,\mathrm{d}\Omega, \qquad
+# K_{ij} = \int_{\Omega_0} \nabla\delta\mathbf{u}_i : \frac{\partial\mathbf{P}}{\partial\mathbf{F}} : \nabla\delta\mathbf{u}_j\,\mathrm{d}\Omega .
+# ```
 function assemble_element!(ke, ge, cell, cv, mp, ue)
     reinit!(cv, cell)
     fill!(ke, 0.0)
@@ -152,9 +200,18 @@ function assemble_global!(K, g, dh, cv, mp, u)
     return
 end
 
-#########################################################
-## Internal force via BᵀP
-#########################################################
+# ## Internal forces and reaction forces
+#
+# The internal nodal force vector
+#
+# ```math
+# \mathbf{f}^{\text{int}}_i = \int_{\Omega_0} \nabla N_i : \mathbf{P}\,\mathrm{d}\Omega
+# ```
+#
+# is assembled without the boundary conditions applied, so at constrained DOFs it equals the
+# reaction force exerted by the supports. It is the same quantity as the unconstrained residual,
+# computed separately because the residual stored in the solver buffer has its constrained entries
+# zeroed.
 function assemble_internal_forces(dh, cv, mp, u)
     f_int = zeros(ndofs(dh))
     n = getnbasefunctions(cv)
@@ -188,9 +245,10 @@ function assemble_internal_forces(dh, cv, mp, u)
     return f_int
 end
 
-#########################################################
-## Boundary nodes and correct reaction extraction
-#########################################################
+# `get_boundary_nodes` collects the unique node IDs of all facets in a facet set.
+# `compute_reaction` maps the DOF vector to nodal force vectors (for linear Lagrange elements the
+# nodal values are the DOF values themselves) and returns the ``x``, ``y`` and ``z`` components at
+# the requested nodes.
 function get_boundary_nodes(grid, facetset)
     boundary_nodes = Set{Int}()
 
@@ -222,7 +280,10 @@ function compute_reaction(dh, f_int, boundary_nodes)
     return Rx, Ry, Rz
 end
 
-## Material
+# ## Material parameters
+#
+# The Lamé parameters follow from Young's modulus and Poisson's ratio:
+# ``\mu = E / (2(1+\nu))`` and ``\lambda = E\nu / ((1+\nu)(1-2\nu))``.
 E_mod = 1.0
 ν = 0.4
 
@@ -231,7 +292,13 @@ E_mod = 1.0
 
 mp = NeoHooke(μ, λ)
 
-## Post-processing storage
+# ## Problem definition for FESolvers.jl
+#
+# FESolvers.jl separates the *solver* (time stepping and Newton iterations) from the *problem*.
+# The problem type `NeoHookeProblem` bundles the model definition `def` (DofHandler,
+# ConstraintHandler, material), a working buffer `buf` (cell values, tangent `K`, residual `r`,
+# unknowns `u`, current time) and a post-processing container `post`. Here `post` also stores the
+# internal force vector of each step for the reaction force evaluation.
 mutable struct NeoHookePost
     solutions::Vector{Vector{Float64}}
     times::Vector{Float64}
@@ -240,7 +307,6 @@ end
 
 NeoHookePost() = NeoHookePost(Vector{Float64}[], Float64[], Vector{Float64}[])
 
-## Problem struct
 struct NeoHookeProblem{PD, PB, PP}
     def::PD
     buf::PB
@@ -279,7 +345,18 @@ end
 
 build_problem(def::NeoHookeModel) = NeoHookeProblem(def, build_buffer(def), NeoHookePost())
 
-## FESolvers interface
+# ### FESolvers interface functions
+#
+# - `getunknowns`, `getresidual`, `getjacobian` expose ``\mathbf{u}``, ``\mathbf{r}`` and
+#   ``\mathbf{K}`` to the solver.
+# - `update_to_next_step!` (start of each time step) evaluates the Dirichlet conditions at the new
+#   time and writes the prescribed values into ``\mathbf{u}``.
+# - `update_problem!` (each Newton iteration) adds the increment ``\Delta\mathbf{u}``, zeroed at
+#   constrained DOFs, to ``\mathbf{u}`` and reassembles ``\mathbf{K}`` and ``\mathbf{r}`` with
+#   homogeneous constraints. On the first call of a step ``\Delta\mathbf{u}`` is `nothing`.
+# - `calculate_convergence_measure` is the residual norm over the free DOFs.
+# - `postprocess!` (initial state and every converged step) stores the solution, the time and the
+#   internal force vector used for the reaction force.
 FESolvers.getunknowns(p::NeoHookeProblem) = p.buf.u
 FESolvers.getresidual(p::NeoHookeProblem) = p.buf.r
 FESolvers.getjacobian(p::NeoHookeProblem) = p.buf.K
@@ -315,7 +392,11 @@ end
 
 FESolvers.handle_converged!(::NeoHookeProblem) = nothing
 
-## Build and solve
+# ## Build and solve
+#
+# The `QuasiStaticSolver` combines a `NewtonSolver` (residual tolerance ``10^{-6}``, at most 30
+# iterations) with a `FixedTimeStepper` taking 10 steps of ``\Delta t = 0.1``, so the full
+# displacement is reached at ``t = 1``.
 def = NeoHookeModel()
 problem = build_problem(def)
 
@@ -326,9 +407,11 @@ solver = QuasiStaticSolver(
 
 solve_problem!(problem, solver)
 
-#########################################################
-## Post-processing: displacements
-#########################################################
+# ## Post-processing: displacements
+#
+# For each stored step (the initial state plus the 10 load steps) the displacement field is
+# evaluated at the grid nodes, giving nodal displacement vectors, their magnitudes and the maximum
+# magnitude per step.
 function solution(dh, disp, numSteps)
     UT = Vector{Vector{Point{3, Float64}}}(undef, numSteps)
     UT_mag = Vector{Vector{Float64}}(undef, numSteps)
@@ -359,9 +442,14 @@ numSteps = length(problem.post.times)
 
 UT, UT_mag, ut_mag_max = solution(problem.def.dh, disp, numSteps)
 
-#########################################################
-## Reaction force curve
-#########################################################
+# ## Reaction force curve
+#
+# The total reaction force on the top face at each step is the sum of the ``z``-components of the
+# internal nodal forces over all top-face nodes:
+#
+# ```math
+# F_z = \sum_{a \in \Gamma_{\text{top}}} f^{\text{int}}_{a,z} .
+# ```
 top_nodes = get_boundary_nodes(grid, getfacetset(grid, "top"))
 
 Fz_curve = zeros(numSteps)
@@ -374,9 +462,11 @@ for i in 1:numSteps
     time_curve[i] = problem.post.times[i]
 end
 
-#########################################################
-## Visualization
-#########################################################
+# ## Visualization
+#
+# The figure has three panels: the deformed cube coloured by displacement magnitude, the reaction
+# force versus pseudo-time, and the reaction force versus the maximum nodal displacement. A slider
+# selects the step (0 = undeformed); it updates the mesh and moves a marker along both curves.
 numInc = length(UT)
 
 scale = 1.0
@@ -409,11 +499,12 @@ hp1 = meshplot!(
 
 Colorbar(fig[1, 2], hp1.plots[1], label = "Displacement magnitude [mm]")
 
+# Force versus load-factor curve with a marker for the selected step.
 ax3 = Axis(
     fig[1, 3],
     title = "Step: $stepStart",
     aspect = AxisAspect(1),
-    xlabel = "Time [s]",
+    xlabel = "Load factor (fraction of prescribed displacement)",
     ylabel = "Force [N]"
 )
 
@@ -426,6 +517,7 @@ hp3 = scatter!(
     color = :red
 )
 
+# Force-displacement curve with a marker for the selected step.
 ax4 = Axis(
     fig[1, 4],
     title = "Step: $stepStart",
@@ -443,12 +535,13 @@ hp4 = scatter!(
     color = :blue
 )
 
+# The slider callback updates all three panels for the selected step.
 hSlider = Slider(fig[2, :], range = incRange, startvalue = stepStart, linewidth = 30)
 
 on(hSlider.value) do stepIndex
     i = stepIndex + 1
 
-    hp1[1] = GeometryBasics.Mesh(VT[i], F)
+    hp1[1] = GeometryBasics.Mesh(VT[i], Fb)
     hp1.color = UT_mag[i]
 
     hp3[1] = Point{2, Float64}(time_curve[i], Fz_curve[i])

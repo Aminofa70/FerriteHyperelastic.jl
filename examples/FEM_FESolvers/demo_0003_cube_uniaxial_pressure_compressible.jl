@@ -1,3 +1,18 @@
+# # Follower pressure on a compressible Neo-Hookean cube (FESolvers.jl)
+#
+# A ``5 \times 5 \times 5`` cube meshed with ``5 \times 5 \times 5`` trilinear hexahedra is compressed
+# by a uniform pressure ``p = 0.5`` on its top face. The pressure is a *follower* load: it always
+# acts normal to the deformed surface and per unit deformed area. The equivalent
+# reference-configuration traction therefore depends on the deformation, which gives an extra
+# (load-stiffness) contribution to the tangent matrix.
+#
+# The material is a compressible Neo-Hookean solid. Symmetry conditions on three orthogonal faces
+# let the cube expand laterally. Ferrite.jl handles the discretisation, and
+# [FESolvers.jl](https://github.com/KnutAM/FESolvers.jl) applies the load in 10 increments and solves
+# each one with Newton–Raphson iterations.
+#
+# ## Packages
+
 using FerriteHyperelastic
 using FerriteHyperelastic.Comodo
 using FerriteHyperelastic.GLMakie
@@ -8,12 +23,14 @@ using FerriteHyperelastic.ComodoFerrite
 using FerriteHyperelastic.Ferrite
 using FerriteHyperelastic.FESolvers
 
-
-## GLMakie setting
+# Activate the GLMakie backend and close any open windows.
 GLMakie.activate!()
 GLMakie.closeall()
 
-## Mesh
+# ## Mesh
+#
+# `hexbox` returns elements `E`, nodes `V`, all element faces `F`, boundary faces `Fb` and boundary
+# labels `Cb`. The labelled boundary faces are added to the Ferrite grid as named facet sets.
 boxDim = [5, 5, 5]
 boxEl = [5, 5, 5]
 E, V, F, Fb, Cb = hexbox(boxDim, boxEl)
@@ -31,7 +48,10 @@ addface!(grid, "top", Fb_top)
 Fb_left = Fb[Cb .== 6]
 addface!(grid, "left", Fb_left)
 
-## Finite Element Values
+# ## Finite element values
+#
+# Trilinear vector Lagrange shape functions. `CellValues` handle the volume integrals and
+# `FacetValues` the pressure integral on the top face.
 function create_values()
     order = 1
     dim = 3
@@ -43,7 +63,10 @@ function create_values()
     return cell_values, facet_values
 end
 
-## Create Degrees of freedom
+# ## Degrees of freedom and boundary conditions
+#
+# One displacement field `:u`. Only symmetry conditions are prescribed: ``u_z = 0`` on the bottom,
+# ``u_y = 0`` on the front and ``u_x = 0`` on the left face.
 function create_dofhandler(grid)
     dh = DofHandler(grid)
     add!(dh, :u, Lagrange{RefHexahedron, 1}()^3)
@@ -60,6 +83,14 @@ function create_bc(dh)
     return ch
 end
 
+# ## Constitutive model
+#
+# Compressible Neo-Hookean strain energy, with ``I_1 = \mathrm{tr}\,\mathbf{C}`` and
+# ``J = \sqrt{\det\mathbf{C}}``:
+#
+# ```math
+# \Psi(\mathbf{C}) = \frac{\mu}{2}(I_1 - 3) - \mu \ln J + \frac{\lambda}{2} (\ln J)^2
+# ```
 struct NeoHooke
     μ::Float64
     λ::Float64
@@ -73,6 +104,8 @@ function Ψ(C, mp::NeoHooke)
     return μ / 2 * (Ic - 3) - μ * log(J) + λ / 2 * (log(J))^2
 end
 
+# Automatic differentiation gives ``\mathbf{S} = 2\,\partial\Psi/\partial\mathbf{C}`` and
+# ``\partial\mathbf{S}/\partial\mathbf{C} = 2\,\partial^2\Psi/\partial\mathbf{C}^2``.
 function constitutive_driver(C, mp::NeoHooke)
     ∂²Ψ∂C², ∂Ψ∂C = Tensors.hessian(y -> Ψ(y, mp), C, :all)
     S = 2.0 * ∂Ψ∂C
@@ -80,6 +113,32 @@ function constitutive_driver(C, mp::NeoHooke)
     return S, ∂S∂C
 end
 
+# ## Element assembly
+#
+# The residual is internal force minus external (pressure) force:
+#
+# ```math
+# g_i = \int_{\Omega_0} \nabla\delta\mathbf{u}_i : \mathbf{P}\,\mathrm{d}\Omega
+#     - \int_{\Gamma_{N,0}} \delta\mathbf{u}_i \cdot \mathbf{T}_0\,\mathrm{d}\Gamma
+# ```
+#
+# A pressure acts against the current outward normal: ``\mathbf{t}\,\mathrm{d}a = -p\,\mathbf{n}\,\mathrm{d}a``.
+# Nanson's formula ``\mathbf{n}\,\mathrm{d}a = J\mathbf{F}^{-T}\mathbf{N}\,\mathrm{d}A`` maps this
+# to the reference configuration:
+#
+# ```math
+# \mathbf{T}_0 = J\,\mathbf{F}^{-T}\cdot(-p\,\mathbf{N})
+# ```
+#
+# Its linearisation, with ``\delta(J\mathbf{F}^{-T}) = J(\mathbf{F}^{-T}:\delta\mathbf{F})\mathbf{F}^{-T} - J\mathbf{F}^{-T}\delta\mathbf{F}^{T}\mathbf{F}^{-T}``,
+# gives the load-stiffness term, which is subtracted from the element tangent:
+#
+# ```math
+# \delta\mathbf{T}_0 = J\left[(\mathbf{F}^{-T}:\delta\mathbf{F})\,\mathbf{F}^{-T}
+#   - \mathbf{F}^{-T}\delta\mathbf{F}^{T}\mathbf{F}^{-T}\right]\cdot(-p\,\mathbf{N})
+# ```
+#
+# The pressure is scaled by the pseudo-time `time` (0 to 1).
 function assemble_element!(ke, ge, cell, cv, fv, mp, ue, ΓN, pressure, time)
     reinit!(cv, cell)
     fill!(ke, 0.0)
@@ -107,7 +166,7 @@ function assemble_element!(ke, ge, cell, cv, fv, mp, ue, ΓN, pressure, time)
         end
     end
 
-    # Follower traction on Neumann boundary
+    ## Follower traction on Neumann boundary
     pressure_current = time * pressure
     for facet in 1:nfacets(cell)
         if FacetIndex(cellid(cell), facet) in ΓN
@@ -140,6 +199,7 @@ function assemble_element!(ke, ge, cell, cv, fv, mp, ue, ΓN, pressure, time)
     return
 end
 
+# The global assembly loops over the cells and scatters element contributions into `K` and `g`.
 function assemble_global!(K, g, dh, cv, fv, mp, u, ΓN, pressure, time)
     n = ndofs_per_cell(dh)
     ke = zeros(n, n)
@@ -155,7 +215,14 @@ function assemble_global!(K, g, dh, cv, fv, mp, u, ΓN, pressure, time)
     return
 end
 
-## Post-processing storage
+# ## Problem definition for FESolvers
+#
+# The problem object combines:
+# - `def` (`NeoHookeModel`): DOF handler, constraints, material, loaded facet set `ΓN` and the
+#   pressure magnitude;
+# - `buf` (`NeoHookeBuffer`): element/facet values, tangent `K`, residual `r`, unknowns `u` and the
+#   current time;
+# - `post` (`NeoHookePost`): stored solutions and times.
 mutable struct NeoHookePost
     solutions::Vector{Vector{Float64}}
     times::Vector{Float64}
@@ -163,7 +230,6 @@ end
 
 NeoHookePost() = NeoHookePost(Vector{Float64}[], Float64[])
 
-## Problem struct
 struct NeoHookeProblem{PD, PB, PP}
     def::PD
     buf::PB
@@ -199,16 +265,27 @@ function build_problem(def::NeoHookeModel)
     return NeoHookeProblem(def, build_buffer(def), NeoHookePost())
 end
 
-## FESolvers interface
+# ## FESolvers interface
+#
+# `QuasiStaticSolver` steps through pseudo-time and solves ``\mathbf{r}(\mathbf{u}, t) = \mathbf{0}``
+# at each step. It calls `update_to_next_step!` at the start of the step and `update_problem!` plus
+# `calculate_convergence_measure` in each Newton iteration. Once the step converges, it calls
+# `postprocess!` and `handle_converged!`. The accessors below expose the unknowns, the residual and
+# the Jacobian.
 FESolvers.getunknowns(p::NeoHookeProblem) = p.buf.u
 FESolvers.getresidual(p::NeoHookeProblem) = p.buf.r
 FESolvers.getjacobian(p::NeoHookeProblem) = p.buf.K
 
+# Store the new time (used to scale the pressure) and update the constraints. All prescribed values
+# are zero.
 function FESolvers.update_to_next_step!(p::NeoHookeProblem, time)
     p.buf.time .= time
     return Ferrite.update!(p.def.ch, time)
 end
 
+# Apply the Newton increment (`Δu === nothing` on the first call of a step), reassemble the tangent
+# and residual, and impose homogeneous constraints on the linear system. The update specification
+# (third argument) is ignored, so a full Newton update is always made.
 function FESolvers.update_problem!(p::NeoHookeProblem, Δu, _)
     if !isnothing(Δu)
         apply_zero!(Δu, p.def.ch)
@@ -221,10 +298,12 @@ function FESolvers.update_problem!(p::NeoHookeProblem, Δu, _)
     return apply_zero!(p.buf.K, p.buf.r, p.def.ch)
 end
 
+# Residual norm over the free DOFs, compared against the Newton tolerance.
 function FESolvers.calculate_convergence_measure(p::NeoHookeProblem, args...)
     return norm(FESolvers.getresidual(p)[free_dofs(p.def.ch)])
 end
 
+# Store the converged displacement and time. FESolvers also calls this once before the first step.
 function FESolvers.postprocess!(p::NeoHookeProblem, solver)
     push!(p.post.solutions, copy(p.buf.u))
     return push!(p.post.times, p.buf.time[1])
@@ -232,22 +311,27 @@ end
 
 FESolvers.handle_converged!(::NeoHookeProblem) = nothing
 
-## Material parameters
+# ## Material parameters
+#
+# ``E = 1`` and ``\nu = 0.3`` are converted to the Lamé parameters.
 Emod = 1.0
 ν = 0.3
 μ = Emod / (2(1 + ν))
 λ = Emod * ν / ((1 + ν) * (1 - 2ν))
 material = NeoHooke(μ, λ)
 
-## Setup
+# ## Setup
 dh = create_dofhandler(grid)
 ch = create_bc(dh)
 
-## Neumann boundary (follower pressure on top face)
+# The follower pressure ``p = 0.5`` acts on the top face and is reached at ``t = 1``.
 ΓN = getfacetset(grid, "top")
 pressure = 0.5
 
-## Build and solve
+# ## Building and solving the problem
+#
+# Full Newton–Raphson (direct solver, no line search, tangent updated every iteration, tolerance
+# ``10^{-9}``) with 10 fixed load steps.
 def = NeoHookeModel(dh, ch, material, ΓN, pressure)
 problem = build_problem(def)
 
@@ -263,6 +347,9 @@ solver = QuasiStaticSolver(
 
 solve_problem!(problem, solver)
 
+# ## Post-processing
+#
+# Convert each stored DOF vector to nodal displacement vectors and their magnitudes.
 function solution(disp, numSteps)
     UT = Vector{Vector{Point{3, Float64}}}(undef, numSteps)
     UT_mag = Vector{Vector{Float64}}(undef, numSteps)
@@ -292,7 +379,7 @@ UT, UT_mag, ut_mag_max = solution(disp, numSteps)
 
 numInc = length(UT)
 
-# Create displaced mesh per step
+# Deformed coordinates per step and a common bounding box for fixed axis limits.
 scale = 1.0
 VT = [V .+ scale .* UT[i] for i in 1:(numSteps)]
 incRange = 0:1:(numInc - 1)
@@ -300,11 +387,13 @@ incRange = 0:1:(numInc - 1)
 min_p = minp([minp(V) for V in VT])
 max_p = maxp([maxp(V) for V in VT])
 
-# === Visualization setup ===
+# ## Visualization
+#
+# The deformed surface is coloured by displacement magnitude, and the slider steps through the
+# load history. Slider value 0 is the initial state.
 fig_disp = Figure(size = (1000, 600))
 stepStart = 1 # Start at undeformed
 ax3 = AxisGeom(fig_disp[1, 1], title = "Step: $stepStart")
-
 
 xlims!(ax3, min_p[1], max_p[1])
 ylims!(ax3, min_p[2], max_p[2])
@@ -319,14 +408,13 @@ hp = meshplot!(
     colorrange = (0, maximum(ut_mag_max))
 )
 
-
 Colorbar(fig_disp[1, 2], hp.plots[1], label = "Displacement magnitude [mm]")
 
 hSlider = Slider(fig_disp[2, 1], range = incRange, startvalue = stepStart, linewidth = 30)
 
 on(hSlider.value) do stepIndex
     i = stepIndex + 1   # shift to 1-based indexing
-    hp[1] = GeometryBasics.Mesh(VT[i], F)
+    hp[1] = GeometryBasics.Mesh(VT[i], Fb)
     hp.color = UT_mag[i]
     ax3.title = "Step: $stepIndex"
 end

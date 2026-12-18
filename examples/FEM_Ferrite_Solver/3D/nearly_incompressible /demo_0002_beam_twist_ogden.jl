@@ -1,3 +1,24 @@
+# # Twisting a nearly incompressible Ogden beam (three-field formulation)
+#
+# This example applies a full 360° twist to a rectangular beam made of a **nearly incompressible
+# two-term Ogden** material. One end of the beam is clamped, while the opposite end face is rotated
+# rigidly about the beam axis (the ``y``-axis). The large rotations and the near incompressibility make this a
+# demanding benchmark (similar to the GIBBON beam-twist demo).
+#
+# - **Geometry / mesh:** a ``10 \times 40 \times 10`` beam meshed with ``5 \times 20 \times 5`` trilinear hexahedra.
+# - **Formulation:** three-field Hu–Washizu formulation with displacement ``\mathbf{u}`` (Q1),
+#   pressure ``p`` (P0) and volume dilatation ``\Theta`` (P0), which avoids volumetric locking.
+# - **Constitutive model:** Ogden strain energy written in principal stretches. Because the derivatives of
+#   eigenvalues are not smooth at repeated eigenvalues (e.g. in the undeformed state), the stress is
+#   obtained exactly by automatic differentiation and the tangent by automatic differentiation at a
+#   slightly perturbed deformation gradient (see the material section).
+# - **Solver:** incremental loading (25 steps) with full Newton–Raphson iterations.
+#
+# The output is an interactive figure with the deformed beam coloured by displacement magnitude and the
+# reaction torque about the beam axis versus the load factor.
+#
+# ## Packages
+
 using FerriteHyperelastic
 using FerriteHyperelastic.Comodo
 using FerriteHyperelastic.GLMakie
@@ -9,13 +30,19 @@ using FerriteHyperelastic.Ferrite
 using FerriteHyperelastic.SparseArrays
 using FerriteHyperelastic.BlockArrays
 using FerriteHyperelastic.LinearAlgebra
+using Random
 
+# Activate the GLMakie backend and close any windows left over from a previous run.
 
-## GLMakie setting
 GLMakie.activate!()
 GLMakie.closeall()
-## Geometry and Mesh Generation
-## Hex_20 mesh type 
+
+# ## Mesh
+#
+# `create_grid` generates a box ``[0, L_x] \times [0, L_y] \times [0, L_z]`` of 8-node (linear) hexahedra.
+# Ferrite attaches the boundary facet sets `"left"`/`"right"` (``x = 0``/``x = L_x``),
+# `"front"`/`"back"` (``y = 0``/``y = L_y``) and `"bottom"`/`"top"` (``z = 0``/``z = L_z``).
+
 function create_grid(Lx, Ly, Lz, nx, ny, nz)
     left = Ferrite.Vec(0.0, 0.0, 0.0)
     right = Ferrite.Vec(Lx, Ly, Lz)
@@ -23,12 +50,17 @@ function create_grid(Lx, Ly, Lz, nx, ny, nz)
     return grid
 end
 
-### call the grid function and generate the mesh
+# The beam is 40 long in the ``y``-direction with a ``10 \times 10`` cross-section.
+
 Lx, Ly, Lz = 10.0, 40.0, 10.0
 nx, ny, nz = 5, 20, 5
 grid = create_grid(Lx, Ly, Lz, nx, ny, nz)
 
-## define the material parameters
+# ## Material and loading parameters
+#
+# A two-term Ogden model with ``c_1 = c_2`` and exponents ``m_1 = 8``, ``m_2 = -8`` is used. The bulk
+# modulus is set to ``K = 100\,c_1``, which makes the material nearly incompressible.
+
 c1 = 1e-3 
 m1 = 8
 c2 = c1
@@ -36,30 +68,26 @@ m2 = -m1
 k_factor = 1e2  #Bulk modulus factor 
 k = c1*k_factor #Bulk modulus
 
-##  define the load factor and number of step
+# The load factor scales the twist angle; `load_factor = 1.0` corresponds to one full revolution, applied
+# in `numSteps` increments.
+
 load_factor = 1.0      # 1.0 = full 360 degree twist
 numSteps = 25
 
-# Usual 2D rotation about the origin in the x-z plane:
+# ## Prescribed twist
 #
-# [x_new]   [ cos(θ)   sin(θ)] [x]
-# [z_new] = [-sin(θ)   cos(θ)] [z]
+# The twisted end face is rotated rigidly in the ``x``–``z`` plane by the angle ``\theta = 2\pi t`` about
+# the beam axis through the centre ``(c_x, c_z) = (L_x/2, L_z/2)``:
 #
-# Therefore:
-# x_new = x*cos(θ) + z*sin(θ)
-# z_new = -x*sin(θ) + z*cos(θ)
-
-
-# the rotation is about the center (cx,cz​)
-# clockwise rotation by an angle θ
-# Rotation about the center (cx, cz) in the x-z plane:
+# ```math
+# \begin{bmatrix} x' \\ z' \end{bmatrix} =
+# \begin{bmatrix} c_x \\ c_z \end{bmatrix} +
+# \begin{bmatrix} \cos\theta & \sin\theta \\ -\sin\theta & \cos\theta \end{bmatrix}
+# \begin{bmatrix} x - c_x \\ z - c_z \end{bmatrix} .
+# ```
 #
-# [x_new]   [cx] + [ cos(θ)   sin(θ)] [x - cx]
-# [z_new] = [cz] + [-sin(θ)   cos(θ)] [z - cz]
-#
-# Therefore:
-# x_new = cx + (x - cx)*cos(θ) + (z - cz)*sin(θ)
-# z_new = cz - (x - cx)*sin(θ) + (z - cz)*cos(θ)
+# `rotation_front` returns the corresponding displacement ``(x' - x,\ 0,\ z' - z)``; the axial displacement is
+# zero. Note that `Lx` and `Lz` are keyword arguments with default 10.0, matching the beam used here.
 
 function rotation_front(X, t; Lx = 10.0, Lz = 10.0)
     θ = 2π * t  # full 360° twist, like the GIBBON demo
@@ -70,7 +98,11 @@ function rotation_front(X, t; Lx = 10.0, Lz = 10.0)
     return Ferrite.Vec{3}((x_new - x, 0.0, z_new - z))
 end
 
-## create Dirichlet boundary conditions
+# ## Boundary conditions
+#
+# The `"back"` face (``y = L_y``) is fully clamped and the `"front"` face (``y = 0``) follows the
+# prescribed rigid rotation, with the pseudo-time ``t`` acting as the load factor.
+
 function create_bc(dh)
     ch = Ferrite.ConstraintHandler(dh)
     add!(ch, Dirichlet(:u, getfacetset(dh.grid, "back"), (x, t) -> [0.0, 0.0, 0.0], [1, 2, 3]))
@@ -80,8 +112,21 @@ function create_bc(dh)
     return ch
 end
 
-## material modeling (Ogden)
-## Derive the gradient (pressure) and Hessian (Tangent stiffness)
+# ## Material model
+#
+# The strain energy combines an isochoric Ogden part in terms of the modified principal stretches
+# ``\tilde\lambda_a = J^{-1/3}\lambda_a`` (with ``\lambda_a^2`` the eigenvalues of
+# ``\mathbf{C} = \mathbf{F}^T\mathbf{F}``), a volumetric part in the independent dilatation ``\Theta``, and a
+# coupling term that enforces ``J = \Theta`` weakly through the pressure ``p``:
+#
+# ```math
+# \Psi(\mathbf{F}, \Theta, p) = \sum_{k=1}^{2} \frac{c_k}{m_k^2}
+#   \left(\tilde\lambda_1^{m_k} + \tilde\lambda_2^{m_k} + \tilde\lambda_3^{m_k} - 3\right)
+#   + \frac{K}{2}(\ln\Theta)^2 + p\,(J - \Theta) .
+# ```
+#
+# The struct stores the Ogden constants ``c_1, c_2, m_1, m_2`` and the bulk modulus ``K``.
+
 struct Ogden
     c1::Float64
     c2::Float64
@@ -90,65 +135,61 @@ struct Ogden
     K::Float64
 end
 
-# ══════════════════════════════════════════════════════════════
-# HYBRID OGDEN CONSTITUTIVE DRIVER
-# Fast path: Tensors.hessian when principal stretches are distinct.
-# Safe path: numerical stress/tangent when eigenvalues of C are repeated
-#            or when AD Hessian returns NaN/Inf.
+# ### Why the tangent is evaluated at a slightly perturbed ``\mathbf{F}``
 #
-# Reason:
-# AD Hessian through eigvals is not reliable at repeated eigenvalues,
-# e.g. C = I -> eigC = [1, 1, 1].
-# ══════════════════════════════════════════════════════════════
+# The Ogden energy is written in terms of the principal stretches, i.e. through the eigenvalues
+# ``c_a = \lambda_a^2`` of ``\mathbf{C}``. The energy itself is smooth, but the individual eigenvalues are
+# not: where two of them coincide, as in the undeformed state ``\mathbf{F} = \mathbf{I}`` or in any uniaxial
+# state with ``\lambda_2 = \lambda_3``, the second derivative computed through the eigen-decomposition
+# contains terms of the form
+#
+# ```math
+# \frac{f'(c_a) - f'(c_b)}{c_a - c_b} \;\to\; \frac{0}{0} \quad \text{for } c_a = c_b ,
+# ```
+#
+# so `Tensors.hessian` returns `NaN`. This is a property of eigenvalues, not a bug in Tensors.jl: any
+# automatic-differentiation tool that differentiates through `eigvals` fails in the same way. (The
+# Neo-Hookean model never meets this problem because it is written with ``\operatorname{tr}\mathbf{C}`` and
+# ``\det\mathbf{F}`` only.) The first derivative, i.e. the stress, is well defined everywhere.
+#
+# The constitutive driver therefore keeps the simple "define ``\Psi`` and differentiate it" workflow and
+# only treats the tangent specially:
+#
+# - the stress ``\mathbf{P} = \partial\Psi/\partial\mathbf{F}`` is computed with `Tensors.gradient` at the
+#   actual ``\mathbf{F}``. It is exact, so the residual and the converged solution are not affected;
+# - the tangent ``\partial^2\Psi/\partial\mathbf{F}^2`` is computed with `Tensors.hessian` at
+#   ``\mathbf{F} + \delta\,\mathbf{G}``. The tiny perturbation splits any repeated eigenvalues, so the
+#   derivative is well defined, and the tangent is off by only ``\mathcal{O}(\delta)``, which does not
+#   affect the convergence of Newton's method.
+#
+# The two choices in this technique are:
+#
+# - ``\delta = 10^{-8}``: the perturbation error grows like ``\delta`` and the round-off error like
+#   ``\varepsilon/\delta`` (with ``\varepsilon \approx 2.2\times10^{-16}`` the machine precision), so the
+#   total error is smallest at ``\delta \approx \sqrt{\varepsilon} \approx 10^{-8}``, giving a tangent
+#   accurate to about ``10^{-8}``;
+# - ``\mathbf{G}``: a fixed random ``3\times3`` direction of unit norm. A direction without structure splits
+#   repeated eigenvalues for any ``\mathbf{F}`` (the identity, diagonal or skew-symmetric matrices can
+#   fail to do so), and the fixed seed makes the results reproducible.
+#
+# Compared with switching to a finite-difference tangent at repeated eigenvalues, this works for any
+# Ogden exponents ``m_k``, needs one gradient and one Hessian per quadrature point, and needs no
+# eigenvalue-gap detection.
 
-# Converts a 3×3 real-valued matrix into a second-order tensor in 3D.
-# The input matrix A is copied into a Tensor{2, 3} using Float64 values.
-function tensor2_from_matrix(A::AbstractMatrix{<:Real})
-    return Tensor{2, 3}(Float64[
-        A[1, 1] A[1, 2] A[1, 3]
-        A[2, 1] A[2, 2] A[2, 3]
-        A[3, 1] A[3, 2] A[3, 3]
-    ])
+const PERTURBATION_DIRECTION = let A = randn(MersenneTwister(1234), 3, 3)
+    Tensor{2, 3}(A / norm(A))
 end
 
-# Converts a 3×3×3×3 Float64 array into a fourth-order tensor in 3D.
-# The input array A is used directly to construct a Tensor{4, 3}.
-function tensor4_from_array(A::Array{Float64, 4})
-    return Tensor{4, 3}(A)
-end
+# `finite_tensor` checks that all components of a tensor are finite (no `NaN` or `Inf`); the element
+# routine uses it as a safety check on the constitutive output.
 
-# Creates a second-order basis tensor e_a ⊗ e_b in 3D.
-# The returned tensor has value 1.0 at index (a, b) and 0.0 everywhere else.
-function basis_tensor_2(a::Int, b::Int)
-    A = zeros(3, 3)
-    A[a, b] = 1.0
-    return tensor2_from_matrix(A)
-end
-
-# Checks whether all components of a tensor-like object are finite.
-# Returns true only if every value in x is finite, meaning no NaN or Inf values are present.
 function finite_tensor(x)
     return all(isfinite, collect(x))
 end
-
-# Detect when the spectral AD Hessian is dangerous.
-# If two eigenvalues are equal/very close, the ordered eigenvalue map
-# is not smooth enough for a reliable Hessian.
-function has_repeated_eigs(F; tol = 1.0e-8)
-    C = tdot(F)
-    eigC = eigvals(Symmetric(Matrix(C)))
-
-    if any(x -> x <= 0.0 || !isfinite(x), eigC)
-        return true
-    end
-
-    gap12 = abs(eigC[1] - eigC[2])
-    gap23 = abs(eigC[2] - eigC[3])
-    gap13 = abs(eigC[1] - eigC[3])
-
-    scale = max(maximum(abs.(eigC)), 1.0)
-    return min(gap12, gap23, gap13) < tol * scale
-end
+# ### Strain-energy function
+#
+# `Ψ` implements the energy above. Inadmissible states (non-positive ``\Theta``, ``J`` or stretches, or
+# non-finite values) return a large penalty value `1.0e30` instead of throwing an error.
 
 function Ψ(F_arg, Θ, p_field, mp::Ogden)
 
@@ -163,7 +204,7 @@ function Ψ(F_arg, Θ, p_field, mp::Ogden)
 
     eigC = eigvals(Symmetric(Cmat))
 
-    # Check before sqrt.
+    ## Check before sqrt.
     if any(x -> x <= 0.0 || !isfinite(x), eigC)
         return 1.0e30
     end
@@ -207,76 +248,28 @@ function Ψ(F_arg, Θ, p_field, mp::Ogden)
     return Ψtotal
 end
 
-# Numerical first Piola stress:
-# P_ab = ∂Ψ / ∂F_ab
-function numerical_P(F, Θ, p_field, mp::Ogden; εP = 1.0e-6)
+# ### Constitutive driver
+#
+# `constitutive_driver` returns everything the element routine needs at one quadrature point:
+# ``\partial\Psi/\partial\mathbf{F}`` (exact, at ``\mathbf{F}``) and ``\partial^2\Psi/\partial\mathbf{F}^2``
+# (at ``\mathbf{F} + \delta\,\mathbf{G}``, see above). Because ``\mathbf{F}`` also enters through ``J``,
+# both include the pressure term ``p\,\partial J/\partial\mathbf{F} = p\,J\,\mathbf{F}^{-T}``. The
+# ``\Theta``-derivatives are evaluated analytically:
+#
+# ```math
+# \frac{\partial\Psi}{\partial\Theta} = \frac{K\ln\Theta}{\Theta} - p, \qquad
+# \frac{\partial^2\Psi}{\partial\Theta^2} = \frac{K(1 - \ln\Theta)}{\Theta^2} .
+# ```
 
-    Pmat = zeros(3, 3)
+function constitutive_driver(F_arg, Θ, p_field, mp::Ogden; δ = 1.0e-8)
 
-    for a in 1:3
-        for b in 1:3
-            Eab = basis_tensor_2(a, b)
+    ψ(y) = Ψ(y, Θ, p_field, mp)
 
-            Ψplus  = Ψ(F + εP * Eab, Θ, p_field, mp)
-            Ψminus = Ψ(F - εP * Eab, Θ, p_field, mp)
+    ## Exact stress at the actual deformation gradient
+    ∂Ψ∂F = Tensors.gradient(ψ, F_arg)
 
-            Pmat[a, b] = (Ψplus - Ψminus) / (2.0 * εP)
-        end
-    end
-
-    return tensor2_from_matrix(Pmat)
-end
-
-# Numerical material tangent:
-# A_ijab = ∂P_ij / ∂F_ab
-function numerical_tangent_F(F, Θ, p_field, mp::Ogden; εA = 1.0e-5, εP = 1.0e-6)
-
-    A = zeros(Float64, 3, 3, 3, 3)
-
-    for a in 1:3
-        for b in 1:3
-            Eab = basis_tensor_2(a, b)
-
-            Pplus  = numerical_P(F + εA * Eab, Θ, p_field, mp; εP = εP)
-            Pminus = numerical_P(F - εA * Eab, Θ, p_field, mp; εP = εP)
-
-            dP = (Pplus - Pminus) / (2.0 * εA)
-
-            for i in 1:3
-                for j in 1:3
-                    A[i, j, a, b] = dP[i, j]
-                end
-            end
-        end
-    end
-
-    return tensor4_from_array(A)
-end
-
-function constitutive_driver(F_arg, Θ, p_field, mp::Ogden)
-
-    use_numeric = has_repeated_eigs(F_arg)
-
-    if !use_numeric
-        try
-            ∂²Ψ∂F²_ad, ∂Ψ∂F_ad =
-                Tensors.hessian(y -> Ψ(y, Θ, p_field, mp), F_arg, :all)
-
-            if finite_tensor(∂Ψ∂F_ad) && finite_tensor(∂²Ψ∂F²_ad)
-                ∂Ψ∂F = ∂Ψ∂F_ad
-                ∂²Ψ∂F² = ∂²Ψ∂F²_ad
-            else
-                use_numeric = true
-            end
-        catch
-            use_numeric = true
-        end
-    end
-
-    if use_numeric
-        ∂Ψ∂F = numerical_P(F_arg, Θ, p_field, mp)
-        ∂²Ψ∂F² = numerical_tangent_F(F_arg, Θ, p_field, mp)
-    end
+    ## Tangent at a slightly perturbed deformation gradient (splits repeated eigenvalues)
+    ∂²Ψ∂F² = Tensors.hessian(ψ, F_arg + δ * PERTURBATION_DIRECTION)
 
     K = mp.K
 
@@ -291,6 +284,22 @@ function constitutive_driver(F_arg, Θ, p_field, mp::Ogden)
 
     return ∂Ψ∂F, ∂²Ψ∂F², ∂Ψ∂Θ, ∂²Ψ∂Θ²
 end
+
+# ## Element assembly
+#
+# The element residual has one block per field,
+#
+# ```math
+# R_u = \int_{\Omega_0} \nabla N_i : \mathbf{P}\, \mathrm{d}V, \qquad
+# R_p = \int_{\Omega_0} N^p_i (J - \Theta)\, \mathrm{d}V, \qquad
+# R_\Theta = \int_{\Omega_0} N^\Theta_i \left(U'(\Theta) - p\right) \mathrm{d}V,
+# ```
+#
+# with ``U(\Theta) = \tfrac{K}{2}(\ln\Theta)^2``. The tangent contains ``K_{uu}``, the symmetric coupling
+# ``K_{up} = K_{pu}^T`` from ``\delta J = J\,\mathbf{F}^{-T} : \nabla N_i``, the coupling
+# ``K_{p\Theta} = K_{\Theta p}^T = -\int N^p N^\Theta \mathrm{d}V`` and ``K_{\Theta\Theta}`` from ``U''(\Theta)``;
+# ``K_{pp}`` is zero. If the constitutive response or ``\mathbf{F}`` becomes non-finite, diagnostic information
+# is printed and the computation stops.
 
 function assemble_element!(Ke, fe, cell, cvu, cvp, cvΘ,mp, ue, pe, Θe)
 
@@ -308,13 +317,13 @@ function assemble_element!(Ke, fe, cell, cvu, cvp, cvΘ,mp, ue, pe, Θe)
     for qp in 1:getnquadpoints(cvu)
         dΩ = getdetJdV(cvu, qp)
 
-        # --- Current state at quadrature point ---
+        ## Current state at quadrature point
         ∇u = function_gradient(cvu, qp, ue)
         F_qp = one(∇u) + ∇u
         p̂ = function_value(cvp, qp, pe)
         Θ̂ = function_value(cvΘ, qp, Θe)
 
-        # --- Constitutive evaluation ---
+        ## Constitutive evaluation
         ∂Ψ∂F, ∂²Ψ∂F², ∂Ψ∂Θ, ∂²Ψ∂Θ² =
             constitutive_driver(F_qp, Θ̂, p̂, mp)
 
@@ -343,26 +352,24 @@ function assemble_element!(Ke, fe, cell, cvu, cvp, cvΘ,mp, ue, pe, Θe)
             println("F = ", F_qp)
             error("Stopping: bad F")
         end
-        # ════════════════════════════════════════════════════
-        # Block 1 — u-equation (equilibrium)
-        #   Rᵤ[i] = ∫ ∇Nᵢ : P dV,  P = ∂Ψ/∂F
-        # ════════════════════════════════════════════════════
+        ## Block 1 — u-equation (equilibrium)
+        ## Rᵤ[i] = ∫ ∇Nᵢ : P dV,  P = ∂Ψ/∂F
         for i in 1:nu
             ∇Nᵢ = shape_gradient(cvu, qp, i)
 
-            # Residual
+            ## Residual
             fe[BlockIndex((1,), (i,))] += (∇Nᵢ ⊡ ∂Ψ∂F) * dΩ
 
-            # Kuu — material + geometric stiffness
+            ## Kuu — material + geometric stiffness
             for j in 1:nu
                 ∇Nⱼ = shape_gradient(cvu, qp, j)
                 Ke[BlockIndex((1, 1), (i, j))] += (∇Nᵢ ⊡ ∂²Ψ∂F² ⊡ ∇Nⱼ) * dΩ
             end
 
-            # δJ_i = J F⁻ᵀ : ∇Nᵢ  (variation of det F)
+            ## δJ_i = J F⁻ᵀ : ∇Nᵢ  (variation of det F)
             δJ_i = J * tr(Finv ⋅ ∇Nᵢ)
 
-            # Kup & Kpu — symmetric coupling
+            ## Kup & Kpu — symmetric coupling
             for j in 1:np
                 Nⱼᵖ = shape_value(cvp, qp, j)
                 Ke[BlockIndex((1, 2), (i, j))] += δJ_i * Nⱼᵖ * dΩ
@@ -370,42 +377,37 @@ function assemble_element!(Ke, fe, cell, cvu, cvp, cvΘ,mp, ue, pe, Θe)
             end
         end
 
-        # ════════════════════════════════════════════════════
-        # Block 2 — p-equation (constraint J = Θ)
-        #   Rₚ[i] = ∫ Nᵢᵖ (J − Θ) dV
-        # ════════════════════════════════════════════════════
+        ## Block 2 — p-equation (constraint J = Θ)
+        ## Rₚ[i] = ∫ Nᵢᵖ (J − Θ) dV
         for i in 1:np
             Nᵢᵖ = shape_value(cvp, qp, i)
 
-            # Residual
+            ## Residual
             fe[BlockIndex((2,), (i,))] += Nᵢᵖ * (J - Θ̂) * dΩ
 
-            # KpΘ — off-diagonal coupling
+            ## KpΘ — off-diagonal coupling
             for j in 1:nΘ
                 NⱼΘ = shape_value(cvΘ, qp, j)
                 Ke[BlockIndex((2, 3), (i, j))] -= Nᵢᵖ * NⱼΘ * dΩ
             end
         end
 
-        # ════════════════════════════════════════════════════
-        # Block 3 — Θ-equation (volumetric constitutive)
-        #   RΘ[i] = ∫ NᵢΘ (U'(Θ) − p) dV
-        #   KΘΘ uses U''(Θ) = K(1 − ln Θ)/Θ²
-        # ════════════════════════════════════════════════════
-        #
+        ## Block 3 — Θ-equation (volumetric constitutive)
+        ## RΘ[i] = ∫ NᵢΘ (U'(Θ) − p) dV
+        ## KΘΘ uses U''(Θ) = K(1 − ln Θ)/Θ²
         for i in 1:nΘ
             NᵢΘ = shape_value(cvΘ, qp, i)
 
-            # Residual
+            ## Residual
             fe[BlockIndex((3,), (i,))] += NᵢΘ * ∂Ψ∂Θ * dΩ
 
-            # KΘΘ — volumetric tangent
+            ## KΘΘ — volumetric tangent
             for j in 1:nΘ
                 NⱼΘ = shape_value(cvΘ, qp, j)
                 Ke[BlockIndex((3, 3), (i, j))] += NᵢΘ * ∂²Ψ∂Θ² * NⱼΘ * dΩ
             end
 
-            # KΘp — (= KpΘᵀ)
+            ## KΘp — (= KpΘᵀ)
             for j in 1:np
                 Nⱼᵖ = shape_value(cvp, qp, j)
                 Ke[BlockIndex((3, 2), (i, j))] -= NᵢΘ * Nⱼᵖ * dΩ
@@ -415,9 +417,10 @@ function assemble_element!(Ke, fe, cell, cvu, cvp, cvΘ,mp, ue, pe, Θe)
     return
 end
 
-# ══════════════════════════════════════════════════════════════
-# 7. GLOBAL ASSEMBLY
-# ══════════════════════════════════════════════════════════════
+# ## Global assembly
+#
+# For each cell the global DOFs are split into displacement, pressure and dilatation parts (in that
+# order), the element contributions are computed and added to the global sparse matrix and residual.
 
 function assemble_global!(K::SparseMatrixCSC, f, cvu, cvp, cvΘ, dh, mp, w)
 
@@ -451,9 +454,9 @@ function assemble_global!(K::SparseMatrixCSC, f, cvu, cvp, cvΘ, dh, mp, w)
     return
 end
 
-# ══════════════════════════════════════════════════════════════
-# 8. FE SETUP HELPERS
-# ══════════════════════════════════════════════════════════════
+# ## Finite element setup
+#
+# All fields are integrated with a ``2 \times 2 \times 2`` Gauss rule; the DOF handler holds `:u`, `:p` and `:Θ`.
 
 function create_values(ipu, ipp, ipΘ)
     qr = QuadratureRule{RefHexahedron}(2)
@@ -472,14 +475,32 @@ function create_dofhandler(grid, ipu, ipp, ipΘ)
     return dh
 end
 
+# ## Reaction torque
+#
+# `get_front_nodes` collects the nodes of the twisted `"front"` face (``y = 0``). `compute_front_torque_y` evaluates the assembled
+# residual at these nodes (where it equals the reaction forces) and sums the torque about the beam axis,
+#
+# ```math
+# M_y = \sum_{\text{nodes}} \left( r_z F_x - r_x F_z \right), \qquad r_x = x - c_x,\ r_z = z - c_z ,
+# ```
+#
+# where ``x = X + u_x`` and ``z = Z + u_z`` are the current (deformed) nodal coordinates. Using the current
+# position as the lever arm is essential here: the twisted face rotates by up to 360°, so the reference
+# coordinates would give a wrong, oscillating torque. ``M_y`` is the ``y``-component of
+# ``\mathbf{r}\times\mathbf{F}``, so it is positive for the positive (right-handed) rotation about ``+y`` applied
+# by `rotation_front`.
+#
+# In Ferrite's `generate_grid` the `"front"` facet set lies at ``y = 0`` (where the rotation is prescribed)
+# and `"back"` at ``y = L_y`` (clamped), so the torque is measured at the end where the twist is applied.
 
-function get_front_nodes(grid, Ly)
+function get_front_nodes(grid)
     nodes = getnodes(grid)
-    return [i for i in eachindex(nodes) if nodes[i].x[2] ≈ Ly]
+    return [i for i in eachindex(nodes) if nodes[i].x[2] ≈ 0.0]
 end
 
-function compute_front_torque_y(dh, grid, residual, front_nodes, Lx, Lz)
+function compute_front_torque_y(dh, grid, residual, u, front_nodes, Lx, Lz)
     f_nodes = vec(evaluate_at_grid_nodes(dh, residual, :u))
+    u_nodes = vec(evaluate_at_grid_nodes(dh, u, :u))
     nodes = getnodes(grid)
 
     cx = Lx / 2
@@ -488,33 +509,37 @@ function compute_front_torque_y(dh, grid, residual, front_nodes, Lx, Lz)
     My = 0.0
 
     for node in front_nodes
-        X = nodes[node].x
+        x = nodes[node].x + u_nodes[node]  # current position
 
-        rx = X[1] - cx
-        rz = X[3] - cz
+        rx = x[1] - cx
+        rz = x[3] - cz
 
         Fx = f_nodes[node][1]
         Fz = f_nodes[node][3]
 
-        My += rx * Fz - rz * Fx
+        My += rz * Fx - rx * Fz  # y-component of r × F
     end
 
     return My
 end
 
-#Standard Newton iteration for the three-field principle.
+# ## Nonlinear solver
+#
+# `solve` sets up the Q1/P0/P0 discretisation, initialises the dilatation DOFs to ``\Theta = 1``, and applies
+# the twist in `numSteps` increments of the load factor. Each increment is solved with Newton–Raphson
+# iterations on the free DOFs until the residual norm is below `NEWTON_TOL`. After convergence the residual
+# is re-assembled to compute the reaction torque, and the nodal displacements are stored for plotting.
 function solve( c1, c2, m1, m2, bulk, grid, load_factor, numSteps; NEWTON_TOL = 1.0e-8, NEWTON_MAXITER = 100)
 
-    # --- Material ---
+    ## Material
     mp = Ogden(c1, c2, m1, m2, bulk)
 
-
-    # --- Interpolations: Q1/P0/P0 ---
+    ## Interpolations: Q1/P0/P0
     ipu = Lagrange{RefHexahedron, 1}()^3
     ipp = DiscontinuousLagrange{RefHexahedron, 0}()
     ipΘ = DiscontinuousLagrange{RefHexahedron, 0}()
 
-    # --- FE setup ---
+    ## FE setup
     dh = create_dofhandler(grid, ipu, ipp, ipΘ)
     dbcs = create_bc(dh)
     cvu, cvp, cvΘ = create_values(ipu, ipp, ipΘ)
@@ -522,29 +547,29 @@ function solve( c1, c2, m1, m2, bulk, grid, load_factor, numSteps; NEWTON_TOL = 
     dbcs = create_bc(dh)
     nd = ndofs(dh)
 
-    # --- Front nodes for torque ---
-    front_nodes = get_front_nodes(grid, Ly)
+    ## Front nodes for torque
+    front_nodes = get_front_nodes(grid)
 
-    # --- Storage for visualization ---
+    ## Storage for visualization
     UT = Vector{Vector{Point{3, Float64}}}(undef, numSteps + 1)
     UT_mag = Vector{Vector{Float64}}(undef, numSteps + 1)
     ut_mag_max = zeros(Float64, numSteps + 1)
 
-    # --- Storage for torque plot ---
+    ## Storage for torque plot
     My_time = zeros(Float64, numSteps + 1)
     My_front = zeros(Float64, numSteps + 1)
 
-    # --- Solution vectors ---
+    ## Solution vectors
     un = zeros(nd)
     u = zeros(nd)
     Δu = zeros(nd)
     ΔΔu = zeros(nd)
 
-    # --- Time/load parameters ---
+    ## Time/load parameters
     Tf = load_factor
     Δt = Tf / numSteps
 
-    # --- Initialize Θ DOFs to 1.0 ---
+    ## Initialize Θ DOFs to 1.0
     Θ_dof_range = dof_range(dh, :Θ)
 
     for cell in CellIterator(dh)
@@ -557,7 +582,7 @@ function solve( c1, c2, m1, m2, bulk, grid, load_factor, numSteps; NEWTON_TOL = 
     apply!(un, dbcs)
     u .= un
 
-    # --- Store initial state ---
+    ## Store initial state
     u_nodes = vec(evaluate_at_grid_nodes(dh, u, :u))
     ux = getindex.(u_nodes, 1)
     uy = getindex.(u_nodes, 2)
@@ -575,9 +600,7 @@ function solve( c1, c2, m1, m2, bulk, grid, load_factor, numSteps; NEWTON_TOL = 
     My_time[1] = 0.0
     My_front[1] = 0.0
 
-    # ══════════════════════════════════════════════════════════
-    # TIME STEPPING + NEWTON
-    # ══════════════════════════════════════════════════════════
+    ## Load stepping with Newton–Raphson iterations
     for step in 1:numSteps
 
         t = step * Δt
@@ -595,7 +618,7 @@ function solve( c1, c2, m1, m2, bulk, grid, load_factor, numSteps; NEWTON_TOL = 
             u .= un .+ Δu
             apply!(u, dbcs)
 
-            # Fresh system every Newton iteration
+            ## Fresh system every Newton iteration
             Ksys = allocate_matrix(dh)
             g = zeros(nd)
 
@@ -622,30 +645,28 @@ function solve( c1, c2, m1, m2, bulk, grid, load_factor, numSteps; NEWTON_TOL = 
             ΔΔu .= 0.0
             ΔΔu[free] .= Ksys[free, free] \ g[free]
 
-            # Optional damping. Keep 1.0 for full Newton.
+            ## Optional damping. Keep 1.0 for full Newton.
             α = 1.0
             Δu .-= α .* ΔΔu
 
             newton_itr += 1
         end
 
-        # Accept converged solution
+        ## Accept converged solution
         un .= u
 
-        # ══════════════════════════════════════════════════════
-        # Reaction torque on front face
-        # Use fresh residual, before applying zero constraints
-        # ══════════════════════════════════════════════════════
+        ## Reaction torque from a freshly assembled residual (no constraints applied),
+        ## evaluated at the twisted face (y = 0)
         K_react = allocate_matrix(dh)
         g_react = zeros(nd)
 
         assemble_global!(K_react,g_react,cvu, cvp, cvΘ,dh, mp, u)
 
-        My_front[step + 1] = compute_front_torque_y( dh, grid, g_react,front_nodes, Lx, Lz)
+        My_front[step + 1] = compute_front_torque_y(dh, grid, g_react, u, front_nodes, Lx, Lz)
 
         println("  My_front = ", My_front[step + 1])
 
-        # --- Post-processing displacement ---
+        ## Post-processing displacement
         u_nodes = vec(evaluate_at_grid_nodes(dh, u, :u))
         ux = getindex.(u_nodes, 1)
         uy = getindex.(u_nodes, 2)
@@ -664,6 +685,11 @@ function solve( c1, c2, m1, m2, bulk, grid, load_factor, numSteps; NEWTON_TOL = 
     return UT, UT_mag, ut_mag_max, My_time, My_front
 end
 
+# ## Run the simulation
+#
+# The load parameters are (re)defined and the problem is solved. Afterwards the Ferrite grid is converted
+# to Comodo's format to obtain the nodal coordinates `V` and boundary faces `Fb` for plotting.
+
 load_factor = 1.0
 numSteps = 25
 
@@ -671,11 +697,13 @@ UT, UT_mag, ut_mag_max, time_curve, My = solve( c1, c2, m1, m2, k,grid, load_fac
 
 E , V, F, Fb, CFb_type   = FerriteToComodo(grid)
 
-
-
 numInc = length(UT)
 
-# Create displaced mesh per step
+# ## Visualisation
+#
+# Build the deformed node coordinates for every increment (`scale` amplifies the displacements if
+# desired) and compute axis limits that contain all deformed configurations.
+
 scale = 1.0
 VT = [V .+ scale .* UT[i] for i in 1:(numSteps + 1)]
 incRange = 0:1:(numInc - 1)
@@ -683,8 +711,9 @@ incRange = 0:1:(numInc - 1)
 min_p = minp([minp(V) for V in VT])
 max_p = maxp([maxp(V) for V in VT])
 
-#######
-# Visualization
+# The left panel shows the deformed beam coloured by displacement magnitude, the right panel the reaction
+# torque versus the load factor (twist angle divided by 360°). The slider steps through the increments and moves the
+# marker on the torque curve; the figure starts at the final, fully twisted state.
 
 fig = Figure(size=(1100,500))
 stepStart = incRange[end]
@@ -692,7 +721,7 @@ ax1 = AxisGeom(fig[1, 1], title = "Step: $stepStart", limits=(min_p[1], max_p[1]
 hp1 = meshplot!(ax1, Fb, VT[end]; strokewidth=2, color=UT_mag[end], transparency=false, colormap = Reverse(:Spectral),colorrange=(0,maximum(ut_mag_max)))
 Colorbar(fig[1, 2],hp1.plots[1],label = "Displacement magnitude [mm]") 
 
-ax2 = Axis(fig[1, 3], title = "Step: $stepStart", xlabel="Time [s]", ylabel="Reaction torque [Nmm]")
+ax2 = Axis(fig[1, 3], title = "Step: $stepStart", xlabel="Load factor (twist angle / 360°)", ylabel="Reaction torque [Nmm]")
 lines!(ax2, time_curve, My, color=:red, linewidth=3)
 hp2 = scatter!(ax2, Point{2,Float64}(time_curve[stepStart+1], My[stepStart+1]), markersize=15, color=:red)
 

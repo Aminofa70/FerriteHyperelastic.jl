@@ -1,3 +1,20 @@
+# # Compressible Neo-Hookean cantilever beam under end traction
+#
+# This example computes the large-deflection bending of a cantilever beam made of a
+# compressible Neo-Hookean material. The beam has dimensions ``10 \times 40 \times 10``
+# (long axis along ``y``) and is meshed with ``5 \times 10 \times 5`` trilinear hexahedra.
+# One end face ("back") is fully clamped, and a downward traction ``\mathbf{t} = [0, 0, -0.1]``
+# acts on the opposite end face ("front"), producing a transverse shear load at the free end.
+#
+# The traction is defined per unit *deformed* area with a fixed direction, so its contribution
+# to the residual and to the tangent stiffness depends on the deformation (via Nanson's formula)
+# and is linearised consistently. The nonlinear problem is solved with Ferrite.jl using an
+# incremental Newton–Raphson scheme, and the result is an interactive plot of the bending beam.
+#
+# ## Packages
+#
+# All required packages are re-exported by FerriteHyperelastic: Comodo (meshing), GLMakie
+# (visualization), GeometryBasics, ComodoFerrite (mesh conversion) and Ferrite (finite elements).
 using FerriteHyperelastic
 using FerriteHyperelastic.Comodo
 using FerriteHyperelastic.GLMakie
@@ -7,12 +24,19 @@ using FerriteHyperelastic.Statistics
 using FerriteHyperelastic.ComodoFerrite
 using FerriteHyperelastic.Ferrite
 
-
-## GLMakie setting
+# Activate the GLMakie backend and close any windows left over from previous runs.
 GLMakie.activate!()
 GLMakie.closeall()
 
-## Mesh
+# ## Mesh generation
+#
+# `hexbox` creates a structured hexahedral mesh of a box with dimensions `boxDim` and
+# `boxEl` elements per direction. It returns the element connectivity `E`, node coordinates
+# `V`, all faces `F`, the boundary faces `Fb` and their boundary labels `Cb`. The mesh is
+# converted to a Ferrite `Grid` with `ComodoToFerrite`.
+#
+# The two end faces of the beam (normal to ``y``) are registered as named facet sets:
+# label 4 ("back") is the clamped end and label 3 ("front") is the loaded free end.
 boxDim = [10.0, 40.0, 10.0]
 boxEl = [5, 10, 5]
 E, V, F, Fb, Cb = hexbox(boxDim, boxEl)
@@ -23,8 +47,11 @@ addface!(grid, "back", Fb_back)
 Fb_front = Fb[Cb .== 3]
 addface!(grid, "front", Fb_front)
 
-
-## Finite Elemenet Values
+# ## Finite element values
+#
+# The displacement field is interpolated with trilinear vector-valued Lagrange shape functions.
+# `CellValues` (``2 \times 2 \times 2`` Gauss rule) are used for the volume integrals and
+# `FacetValues` (one-point facet rule) for the traction integral over the loaded face.
 function create_values()
     order = 1
     dim = 3
@@ -36,7 +63,10 @@ function create_values()
     return cell_values, facet_values
 end
 
-## Create Degrees of freedom
+# ## Degrees of freedom
+#
+# A single vector field `:u` (the displacement, three components per node) is added to the
+# `DofHandler`.
 function create_dofhandler(grid)
     dh = Ferrite.DofHandler(grid)
     Ferrite.add!(dh, :u, Ferrite.Lagrange{Ferrite.RefHexahedron, 1}()^3)
@@ -44,7 +74,10 @@ function create_dofhandler(grid)
     return dh
 end
 
-
+# ## Boundary conditions
+#
+# The back face is fully clamped: all three displacement components are set to zero.
+# The free end is loaded by a traction (a Neumann condition) handled during assembly.
 function create_bc(dh, grid)
     ch = Ferrite.ConstraintHandler(dh)
     dbc = Dirichlet(:u, getfacetset(grid, "back"), (x, t) -> [0.0, 0.0, 0.0], [1, 2, 3]) # bcSupportList_Z
@@ -54,7 +87,17 @@ function create_bc(dh, grid)
     return ch
 end
 
-
+# ## Material model: compressible Neo-Hookean
+#
+# The material is described by the compressible Neo-Hookean strain energy density, written
+# in terms of the right Cauchy–Green tensor ``\mathbf{C} = \mathbf{F}^T\mathbf{F}``:
+#
+# ```math
+# \Psi(\mathbf{C}) = \frac{\mu}{2}(I_1 - 3) - \mu \ln J + \frac{\lambda}{2} (\ln J)^2,
+# ```
+#
+# where ``I_1 = \mathrm{tr}\,\mathbf{C}``, ``J = \sqrt{\det \mathbf{C}} = \det \mathbf{F}``,
+# and ``\mu``, ``\lambda`` are the Lamé parameters.
 struct NeoHooke
     μ::Float64
     λ::Float64
@@ -68,6 +111,13 @@ function Ψ(C, mp::NeoHooke)
     return μ / 2 * (Ic - 3) - μ * log(J) + λ / 2 * (log(J))^2
 end
 
+# The second Piola–Kirchhoff stress and its derivative with respect to ``\mathbf{C}`` are
+# obtained by automatic differentiation of ``\Psi`` (via `Tensors.hessian`):
+#
+# ```math
+# \mathbf{S} = 2 \frac{\partial \Psi}{\partial \mathbf{C}}, \qquad
+# \frac{\partial \mathbf{S}}{\partial \mathbf{C}} = 2 \frac{\partial^2 \Psi}{\partial \mathbf{C}^2}.
+# ```
 function constitutive_driver(C, mp::NeoHooke)
     ∂²Ψ∂C², ∂Ψ∂C = Tensors.hessian(y -> Ψ(y, mp), C, :all)
     S = 2.0 * ∂Ψ∂C
@@ -75,7 +125,41 @@ function constitutive_driver(C, mp::NeoHooke)
     return S, ∂S∂C
 end;
 
-
+# ## Element assembly
+#
+# The element routine has two parts.
+#
+# **Volume contribution.** At each quadrature point the deformation gradient
+# ``\mathbf{F} = \mathbf{I} + \nabla \mathbf{u}``, the first Piola–Kirchhoff stress
+# ``\mathbf{P} = \mathbf{F}\mathbf{S}`` and the tangent ``\partial \mathbf{P}/\partial \mathbf{F}``
+# are evaluated, giving the internal force vector and material stiffness
+#
+# ```math
+# g_i = \int_{\Omega_0} \nabla \delta \mathbf{u}_i : \mathbf{P} \, \mathrm{d}\Omega, \qquad
+# K_{ij} = \int_{\Omega_0} \nabla \delta \mathbf{u}_i : \frac{\partial \mathbf{P}}{\partial \mathbf{F}} : \nabla \delta \mathbf{u}_j \, \mathrm{d}\Omega .
+# ```
+#
+# **Traction contribution.** For facets in the Neumann set ``\Gamma_N`` the prescribed traction
+# ``\mathbf{t}_n`` (force per unit deformed area, fixed direction) is mapped to the reference
+# configuration using Nanson's formula, ``\mathrm{d}a = J \sqrt{\mathbf{N}_0 \cdot \mathbf{C}^{-1} \mathbf{N}_0}\,\mathrm{d}A``:
+#
+# ```math
+# \mathbf{T}_0 = \Phi\,\mathbf{t}_n, \qquad \Phi = J \sqrt{\alpha}, \qquad
+# \alpha = \mathbf{N}_0 \cdot \mathbf{C}^{-1} \mathbf{N}_0 ,
+# ```
+#
+# where ``\mathbf{N}_0`` is the reference outward normal. The external force
+# ``\int_{\Gamma_0} \delta \mathbf{u}_i \cdot \mathbf{T}_0 \, \mathrm{d}\Gamma`` is subtracted from
+# the residual. Because ``\Phi`` depends on the displacement, its linearisation
+#
+# ```math
+# \delta \Phi = \sqrt{\alpha}\,\delta J + \frac{J}{2\sqrt{\alpha}}\,\delta\alpha, \qquad
+# \delta J = J\,\mathbf{F}^{-T} : \delta\mathbf{F}, \qquad
+# \delta \alpha = -\mathbf{m} \cdot \delta\mathbf{C}\,\mathbf{m}, \quad \mathbf{m} = \mathbf{C}^{-1}\mathbf{N}_0,
+# ```
+#
+# with ``\delta\mathbf{C} = \delta\mathbf{F}^T\mathbf{F} + \mathbf{F}^T\delta\mathbf{F}``, adds a
+# load-stiffness term to the element tangent.
 function assemble_element!(ke, ge, cell, cv, fv, mp, ue, ΓN, tn)
     reinit!(cv, cell)
     fill!(ke, 0.0)
@@ -88,13 +172,13 @@ function assemble_element!(ke, ge, cell, cv, fv, mp, ue, ΓN, tn)
         F = one(∇u) + ∇u
 
         C = tdot(F) # F' ⋅ F
-        # Compute stress and tangent
+        ## Compute stress and tangent
         S, ∂S∂C = constitutive_driver(C, mp)
         P = F ⋅ S
         I = one(S)
         ∂P∂F = otimesu(I, S) + 2 * F ⋅ ∂S∂C ⊡ otimesu(F', I)
 
-        # Loop over test functions
+        ## Loop over test functions
         for i in 1:ndofs
             ∇δui = shape_gradient(cv, qp, i)
 
@@ -119,7 +203,7 @@ function assemble_element!(ke, ge, cell, cv, fv, mp, ue, ΓN, tn)
                 C = F' ⋅ F
                 Cinv = inv(C)
                 N₀ = getnormal(fv, q_point)
-                # α = N₀ ⋅ C⁻¹ ⋅ N₀
+                ## α = N₀ ⋅ C⁻¹ ⋅ N₀
                 m = Cinv ⋅ N₀
                 α = N₀ ⋅ m
                 sqrtα = sqrt(α)
@@ -146,15 +230,19 @@ function assemble_element!(ke, ge, cell, cv, fv, mp, ue, ΓN, tn)
     return
 end;
 
+# ## Global assembly
+#
+# The element contributions are assembled into the global sparse tangent matrix `K` and the
+# global residual vector `g` (internal minus external forces).
 function assemble_global!(K, g, dh, cv, fv, mp, u, ΓN, tn)
     n = ndofs_per_cell(dh)
     ke = zeros(n, n)
     ge = zeros(n)
 
-    # start_assemble resets K and g
+    ## start_assemble resets K and g
     assembler = start_assemble(K, g)
 
-    # Loop over all cells in the grid
+    ## Loop over all cells in the grid
     for cell in CellIterator(dh)
         global_dofs = celldofs(cell)
         ue = u[global_dofs] # element dofs
@@ -164,14 +252,29 @@ function assemble_global!(K, g, dh, cv, fv, mp, u, ΓN, tn)
     return
 end;
 
+# ## Incremental Newton–Raphson solver
+#
+# The `solve` function converts Young's modulus ``E`` and Poisson's ratio ``\nu`` into the
+# Lamé parameters
+#
+# ```math
+# \mu = \frac{E}{2(1+\nu)}, \qquad \lambda = \frac{E \nu}{(1+\nu)(1-2\nu)},
+# ```
+#
+# sets up the FE problem with the front (free-end) face as the Neumann boundary ``\Gamma_N``, and ramps
+# the traction linearly with a load factor ``t \in [0, 1]`` in `numSteps` increments
+# (``\mathbf{t}_n = t\,\mathbf{t}_{\text{prescribed}}``). In each increment Newton iterations
+# are performed until the residual norm on the free dofs drops below `NEWTON_TOL`, solving
+# ``\mathbf{K}\,\Delta\Delta\mathbf{u} = \mathbf{g}`` with a direct sparse solver. The
+# converged nodal displacements are stored for post-processing.
 function solve(E, ν, grid, traction_prescribed, numSteps)
 
-    # --- Material ---
+    ## --- Material ---
     μ = E / (2 * (1 + ν))
     λ = (E * ν) / ((1 + ν) * (1 - 2ν))
     mp = NeoHooke(μ, λ)
 
-    # --- FEM setup ---
+    ## --- FEM setup ---
     dh = create_dofhandler(grid)
     dbcs = create_bc(dh, grid)
     cv, fv = create_values()
@@ -180,12 +283,11 @@ function solve(E, ν, grid, traction_prescribed, numSteps)
 
     nd = ndofs(dh)
 
-
     UT = Vector{Vector{Point{3, Float64}}}(undef, numSteps + 1)
     UT_mag = Vector{Vector{Float64}}(undef, numSteps + 1)
     ut_mag_max = zeros(Float64, numSteps + 1)
 
-    # --- Newton vectors ---
+    ## --- Newton vectors ---
     un = zeros(nd)
     u = zeros(nd)
     Δu = zeros(nd)
@@ -194,27 +296,26 @@ function solve(E, ν, grid, traction_prescribed, numSteps)
     K = allocate_matrix(dh)
     g = zeros(nd)
 
-    # --- Parameters ---
+    ## --- Parameters ---
     NEWTON_TOL = 1.0e-8
     NEWTON_MAXITER = 100
 
     Tf = 1.0                    # load factor
     Δt = Tf / numSteps
 
-    # --- Initial condition ---
+    ## --- Initial condition ---
     apply!(un, dbcs)
     u .= un
 
-    # --- Time stepping (UNCHANGED) ---
+    ## --- Load stepping ---
     for (step, t) in enumerate(0.0:Δt:Tf)
         println("\n=== Time step $step, t = $t ===")
 
         fill!(Δu, 0.0)
         newton_itr = 0
 
-        # scaled traction vector
+        ## scaled traction vector
         tn = t .* traction_prescribed
-
 
         while true
             u .= un .+ Δu
@@ -242,14 +343,13 @@ function solve(E, ν, grid, traction_prescribed, numSteps)
 
         un .= u
 
-        # --- Postprocessing ---
+        ## --- Postprocessing ---
         u_nodes = vec(evaluate_at_grid_nodes(dh, u, :u))
         ux = getindex.(u_nodes, 1)
         uy = getindex.(u_nodes, 2)
         uz = getindex.(u_nodes, 3)
 
         disp_points = [Point{3, Float64}([ux[j], uy[j], uz[j]]) for j in eachindex(ux)]
-
 
         UT[step] = disp_points
         UT_mag[step] = norm.(disp_points)
@@ -259,7 +359,12 @@ function solve(E, ν, grid, traction_prescribed, numSteps)
     return UT, UT_mag, ut_mag_max
 end
 
-
+# ## Running the simulation
+#
+# The material has Young's modulus ``E = 10`` and Poisson's ratio ``\nu = 0.3``. A traction
+# of magnitude 0.1 in the ``-z`` direction is applied on the free end face in 10 increments. Units
+# are consistent (e.g. mm, N, MPa). Note that the name `E` is reused here for Young's modulus;
+# the element array `E` returned by `hexbox` is no longer needed at this point.
 E = 10.0
 ν = 0.3
 
@@ -267,10 +372,13 @@ traction_prescribed = [0.0, 0.0, -0.1]
 numSteps = 10
 UT, UT_mag, ut_mag_max = solve(E, ν, grid, traction_prescribed, numSteps)
 
-
+# ## Visualization
+#
+# The deformed configuration of every increment is obtained by adding the nodal
+# displacements to the reference coordinates `V`. The axis limits are set from the bounding
+# box of all deformed states so the view stays fixed while stepping through the increments.
 numInc = length(UT)
 
-# Create displaced mesh per step
 scale = 1.0
 VT = [V .+ scale .* UT[i] for i in 1:(numSteps + 1)]
 incRange = 0:1:(numInc - 1)
@@ -278,11 +386,11 @@ incRange = 0:1:(numInc - 1)
 min_p = minp([minp(V) for V in VT])
 max_p = maxp([maxp(V) for V in VT])
 
-# === Visualization setup ===
+# An interactive GLMakie figure shows the deformed boundary surface coloured by displacement
+# magnitude.
 fig_disp = Figure(size = (1000, 600))
 stepStart = 1 # Start at undeformed
 ax3 = AxisGeom(fig_disp[1, 1], title = "Step: $stepStart")
-
 
 xlims!(ax3, min_p[1], max_p[1])
 ylims!(ax3, min_p[2], max_p[2])
@@ -297,14 +405,14 @@ hp = meshplot!(
     colorrange = (0, maximum(ut_mag_max))
 )
 
-
 Colorbar(fig_disp[1, 2], hp.plots[1], label = "Displacement magnitude [mm]")
 
+# A slider steps through the load increments, updating the mesh coordinates and colours.
 hSlider = Slider(fig_disp[2, 1], range = incRange, startvalue = stepStart, linewidth = 30)
 
 on(hSlider.value) do stepIndex
     i = stepIndex + 1   # shift to 1-based indexing
-    hp[1] = GeometryBasics.Mesh(VT[i], F)
+    hp[1] = GeometryBasics.Mesh(VT[i], Fb)
     hp.color = UT_mag[i]
     ax3.title = "Step: $stepIndex"
 end

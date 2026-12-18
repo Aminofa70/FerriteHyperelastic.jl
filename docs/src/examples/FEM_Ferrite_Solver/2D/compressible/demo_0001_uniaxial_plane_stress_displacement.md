@@ -1,24 +1,51 @@
-# Finite Element for uniaxial plane stress subjected to prescribed displacement
+# Uniaxial Plane Stress Under Prescribed Displacement
 
-### Dependencies
+This tutorial solves a 2D finite-strain problem: a unit square of compressible
+neo-Hookean material is clamped on its left edge and pulled to the right by a
+prescribed horizontal displacement of its right edge. The analysis assumes
+**plane stress**. The out-of-plane stress ``S_{33}`` must vanish, so at every
+quadrature point the thickness stretch ``\lambda_3`` is found with a local
+Newton iteration before the stresses are evaluated.
+
+The global problem is solved with an incremental Newton–Raphson scheme. The
+displacement is applied in equal load steps, and each linearised system is
+solved with a sparse direct solver (`K \ g`). The page ends with an interactive
+GLMakie figure. A slider moves through the load steps and shows the deformed
+mesh coloured by displacement magnitude.
+
+## Packages
+
+`FerriteHyperelastic` re-exports the packages used here. Ferrite provides the
+finite element machinery. Comodo and ComodoFerrite convert meshes for
+plotting. ForwardDiff and Roots drive the local plane-stress Newton solve.
+GLMakie draws the figure.
 
 ````julia
-using ComodoFerrite
-using ComodoFerrite.Comodo
-using ComodoFerrite.Ferrite
-using ComodoFerrite.Comodo.GeometryBasics
-using ForwardDiff, IterativeSolvers, Roots
-using IterativeSolvers, Roots
-using ComodoFerrite.Comodo.GLMakie
+using FerriteHyperelastic
+using FerriteHyperelastic.GLMakie
+using FerriteHyperelastic.ComodoFerrite
+using FerriteHyperelastic.Comodo
+using FerriteHyperelastic.Ferrite
+using FerriteHyperelastic.GeometryBasics
+using FerriteHyperelastic.ForwardDiff
+using FerriteHyperelastic.Roots
 ````
 
-### Initialization of the plots
+Activate the interactive GLMakie backend and close any open windows.
 
 ````julia
+GLMakie.activate!()
 GLMakie.closeall()
 ````
 
-### Creating a Rectangular Finite Element Grid with Boundary Node Sets
+## Problem setup
+
+### Mesh and boundary node sets
+
+The domain is an ``L_x \times L_y`` rectangle meshed with
+``n_x \times n_y`` bilinear quadrilaterals. Two node sets mark the boundaries.
+`"support_1"` is the left edge (``x = 0``), where the body is clamped.
+`"load"` is the right edge (``x = L_x``), where the displacement is prescribed.
 
 ````julia
 function create_grid(Lx, Ly, nx, ny)
@@ -33,7 +60,12 @@ function create_grid(Lx, Ly, nx, ny)
 end
 ````
 
-###  Finite Element Shape Functions and Quadrature Setup
+### Interpolation and quadrature
+
+The displacement field uses vector-valued linear Lagrange shape functions on
+the reference quadrilateral. Integration uses a 2-point Gauss rule per
+direction (``2 \times 2`` points). The function also builds facet values for
+boundary integrals. They are not needed here because no traction is applied.
 
 ````julia
 function create_values()
@@ -45,7 +77,10 @@ function create_values()
 end
 ````
 
-### Degree of Freedom (DoF) Handler Setup
+### Degrees of freedom
+
+The `DofHandler` gives each node two displacement unknowns,
+``u_x`` and ``u_y``, for the field `:u`.
 
 ````julia
 function create_dofhandler(grid)
@@ -56,7 +91,12 @@ function create_dofhandler(grid)
 end
 ````
 
-### Boundary Condition (Dirichlet) Setup
+### Dirichlet boundary conditions
+
+Both displacement components are fixed on the left edge. On the right edge,
+only ``u_x`` is prescribed, and it equals the time-like parameter ``t``. The
+solver later raises ``t`` step by step to the target displacement. ``u_y`` on
+the right edge is left free, so the specimen can contract laterally.
 
 ````julia
 function create_bc(dh)
@@ -70,7 +110,18 @@ function create_bc(dh)
 end
 ````
 
-### Neo-Hookean Material Model and Strain Energy Function
+## Constitutive model
+
+### Compressible neo-Hookean strain energy
+
+The material is a compressible neo-Hookean solid with Lamé parameters
+``\mu`` and ``\lambda``. Its strain energy is written in terms of the right
+Cauchy–Green tensor ``\mathbf{C} = \mathbf{F}^T\mathbf{F}``:
+
+```math
+\Psi(\mathbf{C}) = \frac{\mu}{2}(I_1 - 3) - \mu \ln J + \frac{\lambda}{2} (\ln J)^2,
+\qquad I_1 = \operatorname{tr}\mathbf{C}, \quad J = \sqrt{\det \mathbf{C}}
+```
 
 ````julia
 struct NeoHooke
@@ -87,7 +138,15 @@ function Ψ(C, mp::NeoHooke)
 end
 ````
 
-### Constitutive Driver: Stress and Tangent Computation
+### Stress and material tangent
+
+Automatic differentiation (`Tensors.hessian`) gives the second
+Piola–Kirchhoff stress and its derivative with respect to ``\mathbf{C}``:
+
+```math
+\mathbf{S} = 2\frac{\partial \Psi}{\partial \mathbf{C}}, \qquad
+\frac{\partial \mathbf{S}}{\partial \mathbf{C}} = 2\frac{\partial^2 \Psi}{\partial \mathbf{C}^2}
+```
 
 ````julia
 function constitutive_driver(C, mp::NeoHooke)
@@ -98,10 +157,25 @@ function constitutive_driver(C, mp::NeoHooke)
 end;
 ````
 
-### Solving Out-of-Plane Stretch (λ₃) via Newton Method
+### Plane-stress condition: solving for the thickness stretch
+
+In plane stress, the in-plane deformation gradient ``\mathbf{F}_{2D}`` comes
+from the FE displacement field. The thickness stretch ``\lambda_3`` is an
+extra unknown, fixed by the condition that the out-of-plane stress vanishes:
+
+```math
+\mathbf{F} = \begin{bmatrix} \mathbf{F}_{2D} & \mathbf{0} \\ \mathbf{0}^T & \lambda_3 \end{bmatrix},
+\qquad S_{33}\big(\mathbf{C}(\lambda_3)\big) = 0
+```
+
+This scalar equation is solved at each quadrature point with Newton's method
+(`Roots.Newton`). ForwardDiff provides the derivative
+``\mathrm{d}S_{33}/\mathrm{d}\lambda_3``. The initial guess
+``\lambda_3 = 1/\det\mathbf{F}_{2D}`` corresponds to an incompressible
+response.
 
 ````julia
-function solve_lambda3(F2d, mp; tol = 1.0e-10, maxit = 25)
+function solve_lambda3(F2d, mp, qp; tol = 1.0e-10, maxit = 25)
     J2D = det(F2d)
     λ3₀ = inv(J2D)
 
@@ -136,7 +210,29 @@ function solve_lambda3(F2d, mp; tol = 1.0e-10, maxit = 25)
 end
 ````
 
-### Element Residual and Tangent Stiffness Assembly
+## Finite element assembly
+
+### Element residual and tangent stiffness
+
+For each quadrature point, the routine does the following:
+1. It builds ``\mathbf{F}_{2D} = \mathbf{I} + \nabla\mathbf{u}`` from the
+   element displacements.
+2. It finds ``\lambda_3`` and assembles the full 3D deformation gradient.
+3. It computes the first Piola–Kirchhoff stress
+   ``\mathbf{P} = \mathbf{F}\mathbf{S}`` and its tangent
+   ``\partial\mathbf{P}/\partial\mathbf{F}``.
+
+The shape-function gradients are embedded in 3D with a zero out-of-plane row
+and column. The element internal force vector and stiffness matrix are then
+
+```math
+g_i = \int_{\Omega_0} \nabla \delta\mathbf{u}_i : \mathbf{P} \, \mathrm{d}\Omega, \qquad
+K_{ij} = \int_{\Omega_0} \nabla \delta\mathbf{u}_i : \frac{\partial \mathbf{P}}{\partial \mathbf{F}} : \nabla \delta\mathbf{u}_j \, \mathrm{d}\Omega
+```
+
+The integrals are per unit reference thickness. The tangent treats
+``\lambda_3`` as fixed and does not include its dependence on
+``\mathbf{F}_{2D}``.
 
 ````julia
 function assemble_element!(ke, ge, cell, cv, mp, ue)
@@ -153,8 +249,7 @@ function assemble_element!(ke, ge, cell, cv, mp, ue)
             ∇u2d[2, 1] 1.0 + ∇u2d[2, 2]
         ]
 
-
-        λ3 = solve_lambda3(F2d, mp)
+        λ3 = solve_lambda3(F2d, mp, qp)
 
         F = Tensor{2, 3, Float64}(
             (
@@ -201,7 +296,11 @@ function assemble_element!(ke, ge, cell, cv, mp, ue)
 end;
 ````
 
-### Global Residual and Stiffness Matrix Assembly
+### Global assembly
+
+The routine loops over all cells, takes the element displacements from the
+global vector, computes the element contributions, and adds them to the
+global stiffness matrix `K` and residual vector `g`.
 
 ````julia
 function assemble_global!(K, g, dh, cv, mp, u)
@@ -223,7 +322,22 @@ function assemble_global!(K, g, dh, cv, mp, u)
 end;
 ````
 
-### Nonlinear Finite Element Solver with Load Stepping
+## Nonlinear solver with load stepping
+
+`solve` first converts Young's modulus ``E`` and Poisson's ratio ``\nu`` into
+Lamé parameters:
+
+```math
+\mu = \frac{E}{2(1+\nu)}, \qquad \lambda = \frac{E\nu}{(1+\nu)(1-2\nu)}
+```
+
+The prescribed displacement is applied in `numSteps` equal increments. At each
+step, the Dirichlet values are updated and Newton–Raphson iterations run until
+the residual norm on the free DoFs is below `NEWTON_TOL`. Each iteration
+solves ``\mathbf{K}\,\Delta\Delta\mathbf{u} = \mathbf{g}`` with a sparse
+direct solver (`K \ g`), with homogeneous constraints on the Dirichlet DoFs. After each
+converged step, the nodal displacements and their magnitudes are stored for
+plotting.
 
 ````julia
 function solve(E, ν, grid, displacement_prescribed, numSteps)
@@ -238,9 +352,7 @@ function solve(E, ν, grid, displacement_prescribed, numSteps)
     dbcs = create_bc(dh)
     cv, _ = create_values()
 
-
     nd = ndofs(dh)
-
 
     UT = Vector{Vector{Point{2, Float64}}}(undef, numSteps + 1)
     UT_mag = Vector{Vector{Float64}}(undef, numSteps + 1)
@@ -291,8 +403,7 @@ function solve(E, ν, grid, displacement_prescribed, numSteps)
 
             apply_zero!(K, g, dbcs)
 
-            fill!(ΔΔu, 0.0)
-            IterativeSolvers.cg!(ΔΔu, K, g; maxiter = 1000)
+            ΔΔu .= K \ g
             apply_zero!(ΔΔu, dbcs)
 
             Δu .-= ΔΔu
@@ -317,7 +428,13 @@ function solve(E, ν, grid, displacement_prescribed, numSteps)
 end
 ````
 
-### Grid Creation and Conversion to Comodo Format
+## Running the simulation
+
+### Mesh
+
+The specimen is a ``1 \times 1`` square with ``10 \times 10`` elements.
+`FerriteToComodo` extracts the faces `F` and vertices `V` of the mesh for
+plotting.
 
 ````julia
 Lx, Ly = 1, 1
@@ -326,14 +443,19 @@ grid = create_grid(Lx, Ly, nx, ny)
 F, V = FerriteToComodo(grid)
 ````
 
-### Material Properties Definition (Young’s Modulus and Poisson’s Ratio)
+### Material parameters
+
+Young's modulus ``E`` and Poisson's ratio ``\nu`` (consistent units).
 
 ````julia
 E = 10.0
 ν = 0.3
 ````
 
-### Running the Simulation and Computing Displacement Results
+### Solve
+
+The right edge moves by 1.0 in ``x``, which doubles the specimen length. The
+load is applied in 10 steps.
 
 ````julia
 displacement_prescribed = 1.0
@@ -341,7 +463,13 @@ numSteps = 10
 UT, UT_mag, ut_mag_max = solve(E, ν, grid, displacement_prescribed, numSteps)
 ````
 
-### Postprocessing Deformed Mesh and Animation Setup
+## Postprocessing and visualization
+
+### Deformed configurations
+
+Add the stored nodal displacements (optionally scaled by `scale`) to the
+reference vertices to get the deformed mesh for every step. The bounding box
+over all steps fixes the axis limits.
 
 ````julia
 numInc = length(UT)          ## 11 steps: 0 → 10
@@ -360,10 +488,14 @@ min_p = minp([minp(VT[i]) for i in 1:numInc])
 max_p = maxp([maxp(VT[i]) for i in 1:numInc])
 ````
 
-### Interactive Visualization of Deformation with Slider Control
+### Interactive figure
+
+The deformed mesh is drawn with `poly!` and coloured by nodal displacement
+magnitude. A slider selects the load step. Moving it updates the mesh, the
+colours, and the axis title.
 
 ````julia
-fig_disp = Figure(size = (1000, 600))
+fig_disp = Figure(size = (1000, 500))
 stepStart = 1
 ax3 = Axis(fig_disp[1, 1], title = "Step: $stepStart")
 

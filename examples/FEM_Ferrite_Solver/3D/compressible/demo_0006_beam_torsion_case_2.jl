@@ -1,3 +1,16 @@
+# # Torsion of a neo-Hookean beam about its centroidal axis
+#
+# This example is a second torsion benchmark, adapted from the
+# [FElupe](https://felupe.readthedocs.io/en/stable/) documentation. It twists a straight beam with a square
+# ``10 \times 10`` cross-section and length 40 through a full ``360^\circ`` turn. The beam axis is the ``z`` axis,
+# and the cross-section is centred on it. The material is a compressible neo-Hookean solid, and the beam is
+# meshed with linear hexahedra. The bottom face is clamped. The top face is rotated rigidly about the ``z`` axis
+# through prescribed Dirichlet displacements, and its axial displacement is held at zero. The nonlinear problem
+# is solved incrementally with a hand-written Newton–Raphson loop. The tangent is obtained by automatic
+# differentiation of the strain-energy density. An interactive slider plot shows the deformed beam coloured by
+# displacement magnitude.
+#
+# ## Packages
 using FerriteHyperelastic
 using FerriteHyperelastic.Comodo
 using FerriteHyperelastic.GLMakie
@@ -7,12 +20,15 @@ using FerriteHyperelastic.Statistics
 using FerriteHyperelastic.ComodoFerrite
 using FerriteHyperelastic.Ferrite
 
-## This is an example from felupe package : https://felupe.readthedocs.io/en/stable/
-
-## GLMakie setting
+# Activate the GLMakie backend and close any windows left open from earlier runs.
 GLMakie.activate!()
 GLMakie.closeall()
 
+# ## Mesh
+#
+# A structured hexahedral grid on ``[-5, 5] \times [-5, 5] \times [0, 40]``. With this box the beam axis
+# coincides with the ``z`` axis, so the rotation below can be written about the origin. Ferrite's
+# `generate_grid` defines the facet sets `"bottom"` (``z = 0``) and `"top"` (``z = 40``).
 function create_grid(nx, ny, nz)
     left  = Ferrite.Vec(-5.0, -5.0, 0.0)
     right = Ferrite.Vec( 5.0,  5.0, 40.0)
@@ -26,7 +42,10 @@ nx, ny, nz = 5, 5, 20
 
 grid = create_grid(nx, ny, nz)
 
-## Finite Elemenet Values
+# ## Finite element values
+#
+# The displacement field uses trilinear vector Lagrange interpolation, and volume integrals use a
+# ``2 \times 2 \times 2`` Gauss rule. Facet values are created but are not used, because no tractions are applied.
 function create_values()
     order = 1
     dim = 3
@@ -38,7 +57,9 @@ function create_values()
     return cell_values, facet_values
 end
 
-## Create Degrees of freedom
+# ## Degrees of freedom
+#
+# A single three-component displacement field `:u`.
 function create_dofhandler(grid)
     dh = Ferrite.DofHandler(grid)
     Ferrite.add!(dh, :u, Ferrite.Lagrange{Ferrite.RefHexahedron, 1}()^3)
@@ -46,6 +67,16 @@ function create_dofhandler(grid)
     return dh
 end
 
+# ## Boundary conditions
+#
+# The top face rotates rigidly about the ``z`` axis by ``\theta = 2\pi t``, where the pseudo-time is
+# ``t \in [0, 1]``. A point ``(x, y, z)`` moves to
+#
+# ```math
+# x' = x\cos\theta - y\sin\theta, \qquad y' = x\sin\theta + y\cos\theta,
+# ```
+#
+# so the prescribed displacement is ``\mathbf{u} = (x' - x,\ y' - y,\ 0)``.
 function rotation_top(X, t)
     θ = 2π * t
 
@@ -57,6 +88,8 @@ function rotation_top(X, t)
     return Ferrite.Vec{3}((x_new - x, y_new - y, 0.0))
 end
 
+# The bottom face is fully clamped and the top face follows `rotation_top`. All three displacement
+# components are constrained on both faces.
 function create_bc(dh)
     ch = Ferrite.ConstraintHandler(dh)
     add!(ch, Dirichlet(:u, getfacetset(dh.grid, "bottom"), (x, t) -> [0.0, 0.0, 0.0], [1, 2, 3]))
@@ -65,6 +98,15 @@ function create_bc(dh)
     Ferrite.update!(ch, 0.0)
     return ch
 end
+
+# ## Material model
+#
+# Compressible neo-Hookean strain energy in terms of the deformation gradient:
+#
+# ```math
+# \Psi(\mathbf{F}) = \frac{\mu}{2}(I_1 - 3) - \mu \ln J + \frac{\lambda}{2} (\ln J)^2,
+# \qquad I_1 = \mathrm{tr}(\mathbf{F}^T\mathbf{F}),\quad J = \det\mathbf{F}.
+# ```
 struct NeoHooke
     μ::Float64
     λ::Float64
@@ -78,12 +120,19 @@ function Ψ(F, mp::NeoHooke)
     return μ / 2 * (Ic - 3) - μ * log(J) + λ / 2 * (log(J))^2
 end
 
+# Automatic differentiation (`Tensors.hessian`) gives the first Piola–Kirchhoff stress
+# ``\mathbf{P} = \partial\Psi/\partial\mathbf{F}`` and the tangent ``\partial^2\Psi/\partial\mathbf{F}^2``.
 function constitutive_driver(F, mp::NeoHooke)
     ∂²Ψ∂F², ∂Ψ∂F = Tensors.hessian(y -> Ψ(y, mp), F, :all)
     return ∂Ψ∂F, ∂²Ψ∂F²
 end;
 
-
+# ## Element assembly
+#
+# At every quadrature point, ``\mathbf{F} = \mathbf{I} + \nabla\mathbf{u}`` is evaluated. The element then
+# accumulates the internal force vector ``g_i = \int \nabla\delta\mathbf{u}_i : \mathbf{P}\,\mathrm{d}\Omega`` and
+# the consistent tangent
+# ``K_{ij} = \int \nabla\delta\mathbf{u}_i : \frac{\partial\mathbf{P}}{\partial\mathbf{F}} : \nabla\delta\mathbf{u}_j\,\mathrm{d}\Omega``.
 function assemble_element!(ke, ge, cell, cv, mp, ue)
     reinit!(cv, cell)
     fill!(ke, 0.0)
@@ -98,7 +147,7 @@ function assemble_element!(ke, ge, cell, cv, mp, ue)
         ∂Ψ∂F, ∂²Ψ∂F² = constitutive_driver(F, mp)
         P = ∂Ψ∂F
 
-        # Loop over test functions
+        ## Loop over test functions
         for i in 1:ndofs
             ∇δui = shape_gradient(cv, qp, i)
 
@@ -115,15 +164,19 @@ function assemble_element!(ke, ge, cell, cv, mp, ue)
     return
 end;
 
+# ## Global assembly
+#
+# Loop over all cells and scatter the element stiffness matrices and residuals into the global sparse
+# matrix `K` and vector `g`.
 function assemble_global!(K, g, dh, cv, mp, u)
     n = ndofs_per_cell(dh)
     ke = zeros(n, n)
     ge = zeros(n)
 
-    # start_assemble resets K and g
+    ## start_assemble resets K and g
     assembler = start_assemble(K, g)
 
-    # Loop over all cells in the grid
+    ## Loop over all cells in the grid
     for cell in CellIterator(dh)
         global_dofs = celldofs(cell)
         ue = u[global_dofs] # element dofs
@@ -133,27 +186,33 @@ function assemble_global!(K, g, dh, cv, mp, u)
     return
 end;
 
+# ## Incremental Newton–Raphson solver
+#
+# The Lamé parameters are computed from ``E`` and ``\nu`` as
+# ``\mu = E/(2(1+\nu))`` and ``\lambda = E\nu/((1+\nu)(1-2\nu))``. The pseudo-time is advanced in `numSteps`
+# equal increments up to `displacement_prescribed`. At each increment, the rotation boundary condition is
+# updated and Newton iterations are performed: assemble ``\mathbf{K}`` and ``\mathbf{g}``, check the residual
+# norm on the free degrees of freedom, and solve for the correction ``\Delta\Delta\mathbf{u}`` with
+# a sparse direct solver (`K \ g`). The converged nodal displacements of every step are returned for visualisation.
 function solve(E, ν, grid, displacement_prescribed, numSteps)
 
-    # --- Material ---
+    ## Material
     μ = E / (2 * (1 + ν))
     λ = (E * ν) / ((1 + ν) * (1 - 2ν))
     mp = NeoHooke(μ, λ)
 
-    # --- FEM setup ---
+    ## FEM setup
     dh = create_dofhandler(grid)
     dbcs = create_bc(dh)
     cv, _ = create_values()
 
-
     nd = ndofs(dh)
-
 
     UT = Vector{Vector{Point{3, Float64}}}(undef, numSteps + 1)
     UT_mag = Vector{Vector{Float64}}(undef, numSteps + 1)
     ut_mag_max = zeros(Float64, numSteps + 1)
 
-    # --- Newton vectors ---
+    ## Newton vectors: converged state, current iterate, step increment, and Newton correction
     un = zeros(nd)
     u = zeros(nd)
     Δu = zeros(nd)
@@ -162,18 +221,18 @@ function solve(E, ν, grid, displacement_prescribed, numSteps)
     K = allocate_matrix(dh)
     g = zeros(nd)
 
-    # --- Parameters ---
+    ## Solver parameters
     NEWTON_TOL = 1.0e-8
     NEWTON_MAXITER = 100
 
     Tf = displacement_prescribed
     Δt = Tf / numSteps
 
-    # --- Initial condition ---
+    ## Initial condition
     apply!(un, dbcs)
     u .= un
 
-    # --- Time stepping (UNCHANGED) ---
+    ## Time stepping
     for (step, t) in enumerate(0.0:Δt:Tf)
         println("\n=== Time step $step, t = $t ===")
 
@@ -198,8 +257,7 @@ function solve(E, ν, grid, displacement_prescribed, numSteps)
 
             apply_zero!(K, g, dbcs)
 
-            fill!(ΔΔu, 0.0)
-            IterativeSolvers.cg!(ΔΔu, K, g; maxiter = 1000)
+            ΔΔu .= K \ g
             apply_zero!(ΔΔu, dbcs)
 
             Δu .-= ΔΔu
@@ -208,14 +266,13 @@ function solve(E, ν, grid, displacement_prescribed, numSteps)
 
         un .= u
 
-        # --- Postprocessing ---
+        ## Postprocessing: nodal displacement vectors and their magnitudes
         u_nodes = vec(evaluate_at_grid_nodes(dh, u, :u))
         ux = getindex.(u_nodes, 1)
         uy = getindex.(u_nodes, 2)
         uz = getindex.(u_nodes, 3)
 
         disp_points = [Point{3, Float64}([ux[j], uy[j], uz[j]]) for j in eachindex(ux)]
-
 
         UT[step] = disp_points
         UT_mag[step] = norm.(disp_points)
@@ -225,20 +282,25 @@ function solve(E, ν, grid, displacement_prescribed, numSteps)
     return UT, UT_mag, ut_mag_max
 end
 
-
+# ## Running the simulation
+#
+# Convert the grid to Comodo format for plotting. This gives the node coordinates `V` and the boundary faces
+# `Fb`. The variable `E` is then reused for Young's modulus.
 E, V, F, Fb, Cb = FerriteToComodo(grid)
 
-
+# Material parameters, followed by the load factor: a final pseudo-time of 1 corresponds to one full turn of
+# the top face, applied in 50 increments.
 E = 10.0
 ν = 0.3
 
-## load factor
 displacement_prescribed = 1.0
 numSteps = 50
 UT, UT_mag, ut_mag_max = solve(E, ν, grid, displacement_prescribed, numSteps)
 numInc = length(UT)
 
-# Create displaced mesh per step
+# ## Visualisation
+#
+# Build the deformed coordinates for every step and fixed axis limits that enclose all of them.
 scale = 1.0
 VT = [V .+ scale .* UT[i] for i in 1:(numSteps + 1)]
 incRange = 0:1:(numInc - 1)
@@ -246,11 +308,11 @@ incRange = 0:1:(numInc - 1)
 min_p = minp([minp(V) for V in VT])
 max_p = maxp([maxp(V) for V in VT])
 
-# === Visualization setup ===
+# Plot the boundary surface coloured by displacement magnitude, with a slider that steps through the load
+# increments.
 fig_disp = Figure(size = (1000, 600))
 stepStart = 1 # Start at undeformed
 ax3 = AxisGeom(fig_disp[1, 1], title = "Step: $stepStart")
-
 
 xlims!(ax3, min_p[1], max_p[1])
 ylims!(ax3, min_p[2], max_p[2])
@@ -271,16 +333,16 @@ hSlider = Slider(fig_disp[2, 1], range = incRange, startvalue = stepStart, linew
 
 on(hSlider.value) do stepIndex
     i = stepIndex + 1   # shift to 1-based indexing
-    hp[1] = GeometryBasics.Mesh(VT[i], F)
+    hp[1] = GeometryBasics.Mesh(VT[i], Fb)
     hp.color = UT_mag[i]
     ax3.title = "Step: $stepIndex"
 end
 
 slidercontrol(hSlider, ax3)
 
-## for gif
-# record(fig_disp, "beam_twist.gif", 1:(numSteps+1); framerate=10) do i
-#     stepIndex = i - 1
-#     set_close_to!(hSlider, stepIndex)
-# end
+# To export an animation instead, uncomment the `record` block below.
+## record(fig_disp, "beam_twist.gif", 1:(numSteps+1); framerate=10) do i
+##     stepIndex = i - 1
+##     set_close_to!(hSlider, stepIndex)
+## end
 display(GLMakie.Screen(), fig_disp)

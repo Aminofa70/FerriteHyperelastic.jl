@@ -1,3 +1,26 @@
+# # Gravity loading of a breast model with a nearly incompressible Ogden material
+#
+# This tutorial computes the large deformation of an idealised breast under its own weight.
+# The geometry is a parametric breast surface generated with
+# [Mammo.jl](https://github.com/COMODO-research/Mammo.jl), meshed with linear tetrahedra through TetGen
+# (via Comodo.jl), and converted to a Ferrite grid with ComodoFerrite.jl.
+#
+# Breast tissue is soft and nearly incompressible. It is modelled with a two-term Ogden
+# hyperelastic law written in terms of the isochoric principal stretches. To avoid
+# volumetric locking of linear tetrahedra, the problem is solved with a three-field
+# ``(\mathbf{u}, p, \Theta)`` mixed formulation: continuous linear displacements, plus an
+# element-wise constant pressure ``p`` and dilatation ``\Theta``.
+#
+# The chest wall is fully clamped and a gravity body force is ramped up linearly over a
+# number of load steps. Each step is solved with a full Newton-Raphson method. The tangent
+# is obtained by automatic differentiation of the strain-energy function; because the principal
+# stretches can coincide, it is evaluated at a slightly perturbed deformation gradient (see the
+# material section). The result is an
+# interactive plot of the deformed breast, coloured by displacement magnitude, with a
+# slider to step through the load history.
+#
+# ## Packages
+
 using Mammo
 using Mammo.Comodo
 using Mammo.Comodo.GLMakie
@@ -11,9 +34,10 @@ using Ferrite
 using SparseArrays
 using BlockArrays
 using LinearAlgebra
-# ================================================================================
-# Visualization settings
-# ================================================================================
+
+# ## Visualization settings
+#
+# Close any open GLMakie windows and set a few plotting defaults.
 
 GLMakie.closeall()
 
@@ -21,9 +45,16 @@ strokewidth = 0.5
 cmap = Makie.Categorical(:Spectral)
 depth_shift = Float32(0.0)
 
-# ================================================================================
-# Geometry parameters
-# ================================================================================
+# ## Problem parameters
+#
+# ### Geometry
+#
+# These parameters control the parametric breast surface produced by `breast_surface`,
+# which deforms a closed hemisphere: `n` is the hemisphere refinement level, `r` the base
+# radius, `r1` and `r2` the outer areola and nipple radii, `w` and `h` the areola bulge
+# and nipple heights, `sy` a scaling in the ``y`` direction, and `gravityShiftPercentage`
+# a lateral (``x``) shift of the apex, as a fraction of `r`, that mimics sagging.
+# All lengths are in mm.
 
 n = 3
 r = 40.0
@@ -34,10 +65,13 @@ h = r2 / 1.5
 sy = 1.0
 gravityShiftPercentage = 0.5
 
-
-# ================================================================================
-# Load parameters
-# ================================================================================
+# ### Loading
+#
+# The gravity load is applied over `numSteps` equal increments of a pseudo-time running
+# from 0 to `load_time`. The model uses the consistent unit system mm, tonne, s, so that
+# forces are in N and stresses in MPa: the soft tissue density is
+# ``\rho = 10^{-9}`` tonne/mm³ (1000 kg/m³) and the gravitational acceleration is
+# ``g = 9810`` mm/s².
 
 time_steps = 25
 step_size = 1.0 / time_steps
@@ -49,9 +83,12 @@ gravityConstant = 9.81 * 1e3
 
 gravityVector = Tensors.Vec{3,Float64}((0.0, 0.0, gravityConstant))
 
-# ================================================================================
-# Ogden parameters
-# ================================================================================
+# ### Ogden material parameters
+#
+# The two-term Ogden model uses coefficients ``c_1, c_2`` (MPa) and exponents
+# ``m_1, m_2``. With ``c_2 = c_1`` and ``m_2 = -m_1`` the small-strain shear modulus is
+# ``\mu = (c_1 + c_2)/2 = c_1`` (about 0.67 kPa here). The bulk modulus is chosen as
+# ``K = 100\,c_1``, so the material is nearly, but not exactly, incompressible.
 
 bulkModulusFactor = 100.0
 
@@ -61,9 +98,14 @@ c2 = c1
 m2 = -m1
 Kbulk = bulkModulusFactor * c1
 
-# ================================================================================
-# Geometry and mesh
-# ================================================================================
+# ## Geometry and mesh
+#
+# `breast_surface` returns a closed triangulated surface `F1, V1` together with face
+# labels `C1`, where label 2 marks the flat base of the hemisphere (the chest wall). TetGen fills the volume with
+# linear tetrahedra. The target element volume `vol1` corresponds to a regular
+# tetrahedron with edge length about ``20^{1/3}`` times the mean surface edge length. The
+# tetrahedral mesh is converted to a Ferrite `Grid`, and the boundary facets whose nodes
+# all lie on the chest wall are collected in the facet set `"chest"`.
 
 F1, V1, C1, C_skin = breast_surface(n, r, r1, r2, w, h, sy, gravityShiftPercentage,)
 pointSpacing = mean(edgelengths(F1, V1))
@@ -87,9 +129,11 @@ println("Number of nodes = ", length(V))
 println("Number of elements = ", length(E))
 println("Number of chest nodes = ", length(indices_chest_nodes))
 
-# ================================================================================
-# Boundary condition
-# ================================================================================
+# ## Boundary conditions
+#
+# The breast is attached to the chest wall, so all three displacement components are
+# fixed to zero on the `"chest"` facet set. The pressure and dilatation fields are
+# element-wise constant and need no boundary conditions.
 
 function create_bc(dh)
     ch = Ferrite.ConstraintHandler(dh)
@@ -99,9 +143,9 @@ function create_bc(dh)
     return ch
 end
 
-# ================================================================================
-# Ogden material
-# ================================================================================
+# ## Ogden material
+#
+# The material parameters are stored in a small struct.
 
 struct Ogden
     c1::Float64
@@ -111,44 +155,73 @@ struct Ogden
     K::Float64
 end
 
-function tensor2_from_matrix(A::AbstractMatrix{<:Real})
-    return Tensor{2,3}(Float64[
-        A[1, 1] A[1, 2] A[1, 3]
-        A[2, 1] A[2, 2] A[2, 3]
-        A[3, 1] A[3, 2] A[3, 3]
-    ])
+# ### Why the tangent is evaluated at a slightly perturbed ``\mathbf{F}``
+#
+# The Ogden energy is written in terms of the principal stretches, i.e. through the eigenvalues
+# ``c_a = \lambda_a^2`` of ``\mathbf{C}``. The energy itself is smooth, but the individual eigenvalues are
+# not: where two of them coincide, as in the undeformed state ``\mathbf{F} = \mathbf{I}`` or in any uniaxial
+# state with ``\lambda_2 = \lambda_3``, the second derivative computed through the eigen-decomposition
+# contains terms of the form
+#
+# ```math
+# \frac{f'(c_a) - f'(c_b)}{c_a - c_b} \;\to\; \frac{0}{0} \quad \text{for } c_a = c_b ,
+# ```
+#
+# so `Tensors.hessian` returns `NaN`. This is a property of eigenvalues, not a bug in Tensors.jl: any
+# automatic-differentiation tool that differentiates through `eigvals` fails in the same way. (The
+# Neo-Hookean model never meets this problem because it is written with ``\operatorname{tr}\mathbf{C}`` and
+# ``\det\mathbf{F}`` only.) The first derivative, i.e. the stress, is well defined everywhere.
+#
+# The constitutive driver therefore keeps the simple "define ``\Psi`` and differentiate it" workflow and
+# only treats the tangent specially:
+#
+# - the stress ``\mathbf{P} = \partial\Psi/\partial\mathbf{F}`` is computed with `Tensors.gradient` at the
+#   actual ``\mathbf{F}``. It is exact, so the residual and the converged solution are not affected;
+# - the tangent ``\partial^2\Psi/\partial\mathbf{F}^2`` is computed with `Tensors.hessian` at
+#   ``\mathbf{F} + \delta\,\mathbf{G}``. The tiny perturbation splits any repeated eigenvalues, so the
+#   derivative is well defined, and the tangent is off by only ``\mathcal{O}(\delta)``, which does not
+#   affect the convergence of Newton's method.
+#
+# The two choices in this technique are:
+#
+# - ``\delta = 10^{-8}``: the perturbation error grows like ``\delta`` and the round-off error like
+#   ``\varepsilon/\delta`` (with ``\varepsilon \approx 2.2\times10^{-16}`` the machine precision), so the
+#   total error is smallest at ``\delta \approx \sqrt{\varepsilon} \approx 10^{-8}``, giving a tangent
+#   accurate to about ``10^{-8}``;
+# - ``\mathbf{G}``: a fixed random ``3\times3`` direction of unit norm. A direction without structure splits
+#   repeated eigenvalues for any ``\mathbf{F}`` (the identity, diagonal or skew-symmetric matrices can
+#   fail to do so), and the fixed seed makes the results reproducible.
+#
+# Compared with switching to a finite-difference tangent at repeated eigenvalues, this works for any
+# Ogden exponents ``m_k``, needs one gradient and one Hessian per quadrature point, and needs no
+# eigenvalue-gap detection.
+
+const PERTURBATION_DIRECTION = let A = randn(MersenneTwister(1234), 3, 3)
+    Tensor{2, 3}(A / norm(A))
 end
 
-function tensor4_from_array(A::Array{Float64,4})
-    return Tensor{4,3}(A)
-end
-
-function basis_tensor_2(a::Int, b::Int)
-    A = zeros(3, 3)
-    A[a, b] = 1.0
-    return tensor2_from_matrix(A)
-end
+# `finite_tensor` checks that all components of a tensor are finite (no `NaN` or `Inf`); the element
+# routine uses it as a safety check on the constitutive output.
 
 function finite_tensor(x)
     return all(isfinite, collect(x))
 end
-
-function has_repeated_eigs(F; tol=1.0e-8)
-    C = tdot(F)
-    eigC = eigvals(Symmetric(Matrix(C)))
-
-    if any(x -> x <= 0.0 || !isfinite(x), eigC)
-        return true
-    end
-
-    gap12 = abs(eigC[1] - eigC[2])
-    gap23 = abs(eigC[2] - eigC[3])
-    gap13 = abs(eigC[1] - eigC[3])
-
-    scale = max(maximum(abs.(eigC)), 1.0)
-
-    return min(gap12, gap23, gap13) < tol * scale
-end
+# ### Mixed strain-energy function
+#
+# The principal stretches ``\lambda_a`` are the square roots of the eigenvalues of
+# ``\mathbf{C}``, ``J = \lambda_1\lambda_2\lambda_3``, and the isochoric stretches are
+# ``\tilde{\lambda}_a = J^{-1/3}\lambda_a``. The three-field energy is
+#
+# ```math
+# \Psi(\mathbf{F}, \Theta, p) =
+# \sum_{k=1}^{2} \frac{c_k}{m_k^2}\left(\tilde{\lambda}_1^{m_k} + \tilde{\lambda}_2^{m_k} + \tilde{\lambda}_3^{m_k} - 3\right)
+# + \frac{K}{2}(\ln \Theta)^2 + p\,(J - \Theta),
+# ```
+#
+# where the volumetric part is written in terms of the independent dilatation ``\Theta``,
+# and the pressure ``p`` acts as a Lagrange multiplier that enforces ``J = \Theta`` in a
+# weak sense. A large penalty value (``10^{30}``) is returned for inadmissible states,
+# such as non-positive stretches or non-finite values.
 
 function Ψ(F_arg, Θ, p_field, mp::Ogden)
 
@@ -206,72 +279,28 @@ function Ψ(F_arg, Θ, p_field, mp::Ogden)
     return Ψtotal
 end
 
-function numerical_P(F, Θ, p_field, mp::Ogden; εP=1.0e-6)
+# ### Constitutive driver
+#
+# `constitutive_driver` returns everything the element routine needs at one quadrature point:
+# ``\partial\Psi/\partial\mathbf{F}`` (exact, at ``\mathbf{F}``) and ``\partial^2\Psi/\partial\mathbf{F}^2``
+# (at ``\mathbf{F} + \delta\,\mathbf{G}``, see above). Because ``\mathbf{F}`` also enters through ``J``,
+# both include the pressure term ``p\,\partial J/\partial\mathbf{F} = p\,J\,\mathbf{F}^{-T}``. The
+# ``\Theta``-derivatives are evaluated analytically:
+#
+# ```math
+# \frac{\partial\Psi}{\partial\Theta} = \frac{K\ln\Theta}{\Theta} - p, \qquad
+# \frac{\partial^2\Psi}{\partial\Theta^2} = \frac{K(1 - \ln\Theta)}{\Theta^2} .
+# ```
 
-    Pmat = zeros(3, 3)
+function constitutive_driver(F_arg, Θ, p_field, mp::Ogden; δ = 1.0e-8)
 
-    for a in 1:3
-        for b in 1:3
-            Eab = basis_tensor_2(a, b)
+    ψ(y) = Ψ(y, Θ, p_field, mp)
 
-            Ψplus = Ψ(F + εP * Eab, Θ, p_field, mp)
-            Ψminus = Ψ(F - εP * Eab, Θ, p_field, mp)
+    ## Exact stress at the actual deformation gradient
+    ∂Ψ∂F = Tensors.gradient(ψ, F_arg)
 
-            Pmat[a, b] = (Ψplus - Ψminus) / (2.0 * εP)
-        end
-    end
-
-    return tensor2_from_matrix(Pmat)
-end
-
-function numerical_tangent_F(F, Θ, p_field, mp::Ogden; εA=1.0e-5, εP=1.0e-6)
-
-    A = zeros(Float64, 3, 3, 3, 3)
-
-    for a in 1:3
-        for b in 1:3
-            Eab = basis_tensor_2(a, b)
-
-            Pplus = numerical_P(F + εA * Eab, Θ, p_field, mp; εP=εP)
-            Pminus = numerical_P(F - εA * Eab, Θ, p_field, mp; εP=εP)
-
-            dP = (Pplus - Pminus) / (2.0 * εA)
-
-            for i in 1:3
-                for j in 1:3
-                    A[i, j, a, b] = dP[i, j]
-                end
-            end
-        end
-    end
-
-    return tensor4_from_array(A)
-end
-
-function constitutive_driver(F_arg, Θ, p_field, mp::Ogden)
-
-    use_numeric = has_repeated_eigs(F_arg)
-
-    if !use_numeric
-        try
-            ∂²Ψ∂F²_ad, ∂Ψ∂F_ad =
-                Tensors.hessian(y -> Ψ(y, Θ, p_field, mp), F_arg, :all)
-
-            if finite_tensor(∂Ψ∂F_ad) && finite_tensor(∂²Ψ∂F²_ad)
-                ∂Ψ∂F = ∂Ψ∂F_ad
-                ∂²Ψ∂F² = ∂²Ψ∂F²_ad
-            else
-                use_numeric = true
-            end
-        catch
-            use_numeric = true
-        end
-    end
-
-    if use_numeric
-        ∂Ψ∂F = numerical_P(F_arg, Θ, p_field, mp)
-        ∂²Ψ∂F² = numerical_tangent_F(F_arg, Θ, p_field, mp)
-    end
+    ## Tangent at a slightly perturbed deformation gradient (splits repeated eigenvalues)
+    ∂²Ψ∂F² = Tensors.hessian(ψ, F_arg + δ * PERTURBATION_DIRECTION)
 
     K = mp.K
 
@@ -287,17 +316,38 @@ function constitutive_driver(F_arg, Θ, p_field, mp::Ogden)
     return ∂Ψ∂F, ∂²Ψ∂F², ∂Ψ∂Θ, ∂²Ψ∂Θ²
 end
 
-# ================================================================================
-# Simple gravity body force
-# ================================================================================
+# ## Gravity body force
+#
+# The body force per unit reference volume is ``\mathbf{b} = -\lambda\,\rho\,\mathbf{A}``,
+# where ``\lambda \in [0, 1]`` is the current load factor and
+# ``\mathbf{A} = (0, 0, g)``. Gravity therefore acts in the negative ``z`` direction.
 
 function static_moving_frame_gravity_body_force(ρ, A, load_factor)
     return -load_factor * ρ * A
 end
 
-# ================================================================================
-# Element assembly
-# ================================================================================
+# ## Element assembly
+#
+# The element routine evaluates the residual and the tangent of the three-field problem.
+# The element vectors and matrices are `BlockedArray`s with blocks ordered as
+# ``(\mathbf{u}, p, \Theta)``. With shape functions ``N_i`` (displacement),
+# ``N^p_i`` (pressure) and ``N^\Theta_i`` (dilatation), the residuals are
+#
+# ```math
+# \begin{aligned}
+# R^u_i &= \int_{\Omega_0} \nabla N_i : \frac{\partial \Psi}{\partial \mathbf{F}}\, d\Omega - \int_{\Omega_0} N_i \cdot \mathbf{b}\, d\Omega, \\
+# R^p_i &= \int_{\Omega_0} N^p_i\,(J - \Theta)\, d\Omega, \\
+# R^\Theta_i &= \int_{\Omega_0} N^\Theta_i\, \frac{\partial \Psi}{\partial \Theta}\, d\Omega .
+# \end{aligned}
+# ```
+#
+# Linearising these residuals gives the blocks ``K_{uu}`` (from the tangent
+# ``\partial^2\Psi/\partial\mathbf{F}^2``), the symmetric coupling blocks
+# ``K_{up} = K_{pu}^T`` built from ``\delta J = J\,\mathbf{F}^{-T} : \nabla N_i``,
+# ``K_{p\Theta} = K_{\Theta p}^T = -\int N^p N^\Theta\, d\Omega`` and
+# ``K_{\Theta\Theta}`` from ``\partial^2\Psi/\partial\Theta^2``. The routine stops with a
+# diagnostic message if the constitutive response or the kinematics become non-finite.
+
 function assemble_element!(Ke, fe, cell, cvu, cvp, cvΘ, mp, ue, pe, Θe, ρ, A, load_factor)
 
     reinit!(cvu, cell)
@@ -352,22 +402,20 @@ function assemble_element!(Ke, fe, cell, cvu, cvp, cvΘ, mp, ue, pe, Θe, ρ, A,
             error("Stopping: bad F")
         end
 
-        # ----------------------------------------------------------------------
-        # Block 1: displacement equilibrium
-        # ----------------------------------------------------------------------
+        ## Block 1: displacement equilibrium
 
         for i in 1:nu
 
             ∇Nᵢ = shape_gradient(cvu, qp, i)
             Nᵢ = shape_value(cvu, qp, i)
 
-            # Internal residual
+            ## Internal residual
             fe[BlockIndex((1,), (i,))] += (∇Nᵢ ⊡ ∂Ψ∂F) * dΩ
 
-            # External gravity body force
+            ## External gravity body force
             fe[BlockIndex((1,), (i,))] -= (Nᵢ ⋅ b) * dΩ
 
-            # Kuu
+            ## Kuu
             for j in 1:nu
                 ∇Nⱼ = shape_gradient(cvu, qp, j)
 
@@ -375,10 +423,10 @@ function assemble_element!(Ke, fe, cell, cvu, cvp, cvΘ, mp, ue, pe, Θe, ρ, A,
                     (∇Nᵢ ⊡ ∂²Ψ∂F² ⊡ ∇Nⱼ) * dΩ
             end
 
-            # δJ_i
+            ## Variation of J: δJ_i = J F⁻ᵀ : ∇Nᵢ
             δJ_i = J * tr(Finv ⋅ ∇Nᵢ)
 
-            # Kup and Kpu
+            ## Kup and Kpu
             for j in 1:np
                 Nⱼᵖ = shape_value(cvp, qp, j)
 
@@ -387,9 +435,7 @@ function assemble_element!(Ke, fe, cell, cvu, cvp, cvΘ, mp, ue, pe, Θe, ρ, A,
             end
         end
 
-        # ----------------------------------------------------------------------
-        # Block 2: pressure equation
-        # ----------------------------------------------------------------------
+        ## Block 2: pressure equation (weak form of J = Θ)
 
         for i in 1:np
 
@@ -404,9 +450,7 @@ function assemble_element!(Ke, fe, cell, cvu, cvp, cvΘ, mp, ue, pe, Θe, ρ, A,
             end
         end
 
-        # ----------------------------------------------------------------------
-        # Block 3: Θ equation
-        # ----------------------------------------------------------------------
+        ## Block 3: Θ equation (∂Ψ/∂Θ = 0)
 
         for i in 1:nΘ
 
@@ -432,9 +476,12 @@ function assemble_element!(Ke, fe, cell, cvu, cvp, cvΘ, mp, ue, pe, Θe, ρ, A,
     return
 end
 
-# ================================================================================
-# Global assembly
-# ================================================================================
+# ## Global assembly
+#
+# The global routine loops over all cells, splits the cell DOFs into the displacement,
+# pressure and dilatation parts (Ferrite numbers the DOFs of a cell field by field, in
+# the order in which the fields were added to the `DofHandler`), computes the element
+# contributions and adds them to the global sparse matrix and residual vector.
 
 function assemble_global!( K::SparseMatrixCSC, f, cvu, cvp , cvΘ, dh, mp, w, ρ, A, load_factor)
 
@@ -469,9 +516,13 @@ function assemble_global!( K::SparseMatrixCSC, f, cvu, cvp , cvΘ, dh, mp, w, ρ
     return
 end
 
-# ================================================================================
-# FE setup
-# ================================================================================
+# ## Finite element setup
+#
+# All three fields share a second-order tetrahedral quadrature rule. The displacement is
+# interpolated with continuous linear Lagrange functions, while pressure and dilatation use
+# discontinuous constant (P0) functions, i.e. one value per element. This
+# ``P_1/P_0/P_0`` combination is the classical choice for avoiding volumetric locking in
+# nearly incompressible problems.
 
 function create_values(ipu, ipp, ipΘ)
     qr = QuadratureRule{RefTetrahedron}(2)
@@ -495,9 +546,18 @@ function create_dofhandler(grid, ipu, ipp, ipΘ)
     return dh
 end
 
-# ================================================================================
-# Solve
-# ================================================================================
+# ## Solver
+#
+# `solve` sets up the material, interpolations, DOF handler and boundary conditions, and
+# then runs an incremental Newton-Raphson scheme. Before the first step the dilatation DOFs
+# are initialised to ``\Theta = 1`` (undeformed state), and the displacement and pressure
+# start at zero.
+#
+# At each load step the load factor ``\lambda = \text{step}/\text{numSteps}`` scales the
+# gravity force. Newton iterations update the step increment `Δu` by solving
+# ``\mathbf{K}\,\Delta\Delta\mathbf{u} = \mathbf{g}`` on the free DOFs until the residual
+# norm drops below `NEWTON_TOL`. After convergence, the nodal displacements are stored for
+# post-processing as `Point`s together with their magnitudes.
 
 function solve(c1, c2, m1, m2, bulk, grid, load_time, numSteps, tissueDensity, gravityVector; NEWTON_TOL = 1.0e-8, NEWTON_MAXITER = 100)
 
@@ -525,7 +585,7 @@ function solve(c1, c2, m1, m2, bulk, grid, load_time, numSteps, tissueDensity, g
     Tf = load_time
     Δt = Tf / numSteps
 
-    # Initialize Θ DOFs to 1.0
+    ## Initialize Θ DOFs to 1.0
     Θ_dof_range = dof_range(dh, :Θ)
 
     for cell in CellIterator(dh)
@@ -539,7 +599,7 @@ function solve(c1, c2, m1, m2, bulk, grid, load_time, numSteps, tissueDensity, g
     apply!(un, dbcs)
     u .= un
 
-    # Store initial state
+    ## Store initial state
     u_nodes = vec(evaluate_at_grid_nodes(dh, u, :u))
 
     ux = getindex.(u_nodes, 1)
@@ -630,13 +690,20 @@ function solve(c1, c2, m1, m2, bulk, grid, load_time, numSteps, tissueDensity, g
     return UT, UT_mag, ut_mag_max
 end
 
+# ## Run the simulation
+#
+# The function returns, for each of the `numSteps + 1` states (including the undeformed
+# one), the nodal displacement vectors, their magnitudes and the maximum magnitude.
+
 UT, UT_mag, ut_mag_max = solve( c1, c2 , m1, m2, Kbulk, grid, load_time, numSteps, tissueDensity,  gravityVector)
 
-
-
-# ================================================================================
-# Visualization
-# ================================================================================
+# ## Visualization
+#
+# The deformed configurations ``\mathbf{x} = \mathbf{X} + \mathbf{u}`` are built for all
+# steps, and fixed axis limits are chosen to enclose all of them. The boundary surface
+# `Fb` is plotted, coloured by displacement magnitude (mm), on a colour scale fixed to the
+# largest displacement over the whole load history. The slider steps through the load
+# increments. The figure opens at the final, fully loaded state.
 
 numInc = length(UT)
 

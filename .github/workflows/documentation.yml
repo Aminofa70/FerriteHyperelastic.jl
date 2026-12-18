@@ -3,40 +3,46 @@ name: Documentation
 on:
   push:
     branches:
-      - main  # Change to your default branch name if not "main"
-  pull_request:
-    branches:
       - main
+    tags: '*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  statuses: write
 
 jobs:
-  build-and-deploy:
+  build:
     runs-on: ubuntu-latest
-
-    permissions:
-      contents: write  # Needed to push to gh-pages branch
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - name: Set up Julia
-        uses: julia-actions/setup-julia@v2
-        with:
-          version: '1.11'  # Match your local Julia version
-
-      - name: Cache Julia packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.julia/artifacts
-          key: ${{ runner.os }}-julia-artifacts-${{ hashFiles('**/Project.toml', '**/Manifest.toml') }}
-
-      - name: Install dependencies
+      - name: Install xvfb and dependencies
         run: |
-          julia --project=docs -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
+          sudo apt-get update
+          sudo apt-get install -y xorg-dev mesa-utils xvfb libgl1 freeglut3-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev
 
-      - name: Build and deploy docs
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.10'
+
+      - uses: julia-actions/cache@v2
+
+      - name: Install docs dependencies
+        run: xvfb-run -s '-screen 0 1024x768x24' julia --project=docs -e 'using Pkg; Pkg.develop(PackageSpec(path=pwd())); Pkg.instantiate()'
+
+      - name: Build and deploy
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: julia --project=docs docs/make.jl
+          DOCUMENTER_KEY: ${{ secrets.DOCUMENTER_KEY }}
+        run: xvfb-run -s '-screen 0 1024x768x24' julia --project=docs docs/make.jl
 
-
+      - name: Run doctests
+        run: |
+          xvfb-run -s '-screen 0 1024x768x24' julia --project=docs -e '
+            using Documenter: DocMeta, doctest
+            using FerriteHyperelastic
+            DocMeta.setdocmeta!(FerriteHyperelastic, :DocTestSetup, :(using FerriteHyperelastic); recursive=true)
+            doctest(FerriteHyperelastic)
+          '

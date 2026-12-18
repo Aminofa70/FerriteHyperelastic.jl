@@ -1,3 +1,22 @@
+# # Cook's membrane: nearly incompressible neo-Hookean solid with a mixed u-p-Θ formulation
+#
+# This example solves the classical **Cook's membrane** benchmark, a tapered plate that is clamped on
+# its left edge and loaded by a vertical shear traction on its right edge. The material is a nearly
+# incompressible neo-Hookean solid (``\nu = 0.4999``) in **plane strain**.
+#
+# Standard displacement-only bilinear elements lock severely in this regime, so the problem is
+# discretized with a three-field **u-p-Θ** mixed formulation (Simo-Taylor-Pister type):
+#
+# - ``\mathbf{u}``: displacement, continuous bilinear (Q1) interpolation,
+# - ``p``: pressure (Lagrange multiplier), element-wise constant (P0),
+# - ``\Theta``: independent volume-change variable, element-wise constant (P0).
+#
+# The traction is applied as a dead load, ramped linearly in pseudo-time from 0 to 1. The nonlinear
+# equations are solved with Newton's method using the **FESolvers.jl** package, which drives the
+# time stepping and Newton iterations through a small set of interface functions that we implement
+# for our problem type. The result is the deformed membrane coloured by displacement magnitude,
+# together with the tip displacement at the upper-right corner (point A).
+
 using FerriteHyperelastic
 using FerriteHyperelastic.Comodo
 using FerriteHyperelastic.GLMakie
@@ -14,7 +33,12 @@ using FerriteHyperelastic.BlockArrays
 GLMakie.activate!()
 GLMakie.closeall()
 
-
+# ## Geometry and mesh
+#
+# The membrane is a quadrilateral with corners ``(0,0)``, ``(48,44)``, ``(48,60)`` and ``(0,44)``
+# (in mm), meshed with `nx × ny` bilinear quadrilaterals. Three sets are defined: the clamped left
+# edge (``x = 0``), the loaded right edge (``x = 48``) and the node at point A ``(48, 60)`` where the
+# tip displacement is monitored.
 function create_cook_grid(nx, ny)
     corners = [
         Ferrite.Vec{2}((0.0, 0.0)),
@@ -31,7 +55,16 @@ end
 
 grid = create_cook_grid(32, 32)
 
-
+# ## Material parameters
+#
+# The shear modulus ``\mu`` is given in MPa and the Poisson's ratio is very close to 0.5. The bulk
+# modulus follows from the linear-elastic relation
+#
+# ```math
+# \kappa = \frac{2\mu(1+\nu)}{3(1-2\nu)},
+# ```
+#
+# which becomes very large as ``\nu \to 0.5``. The applied traction magnitude is in N/mm² (MPa).
 μ = 80.1938   # MPa
 ν = 0.4999
 κ = 2.0 * μ * (1.0 + ν) / (3.0 * (1.0 - 2.0 * ν))
@@ -43,7 +76,11 @@ struct NeoHookean
     κ::Float64
 end
 
-
+# ## Interpolations and FE values
+#
+# The displacement uses vector-valued bilinear Lagrange shape functions, while pressure and
+# volume variable are piecewise constant per element (`DiscontinuousLagrange` of order 0).
+# A 2×2 Gauss rule is used in the cells and a 2-point rule on the facets for the traction integral.
 function create_values()
     ipu = Lagrange{RefQuadrilateral, 1}()^2
     ipp = DiscontinuousLagrange{RefQuadrilateral, 0}()
@@ -57,7 +94,11 @@ function create_values()
     return cvu, cvp, cvΘ, fv
 end
 
-
+# ## Degrees of freedom and boundary conditions
+#
+# The three fields are added to one `DofHandler`, so each cell owns the local DOF vector
+# ``[\mathbf{u}_e, p_e, \Theta_e]`` in that order; this ordering is used for the block structure of the
+# element matrices below. The left edge is clamped in both directions.
 function create_dofhandler(grid)
     dh = DofHandler(grid)
     add!(dh, :u, Lagrange{RefQuadrilateral, 1}()^2)
@@ -74,26 +115,50 @@ function create_bc(dh)
     return ch
 end
 
+# ## Mixed strain energy
+#
+# The energy is split into an isochoric part, a volumetric part written in terms of the independent
+# variable ``\Theta``, and a Lagrange-multiplier term that enforces ``J = \Theta`` weakly:
+#
+# ```math
+# \Psi(\mathbf{F}, \Theta, p) = \frac{\mu}{2}\left(\bar{I}_1 - 3\right)
+#   + \frac{\kappa}{4}\left(\Theta^2 - 1 - 2\ln\Theta\right)
+#   + p\,(J - \Theta),
+# ```
+#
+# where ``J = \det\mathbf{F}``, ``\bar{\mathbf{F}} = J^{-1/3}\mathbf{F}`` and
+# ``\bar{I}_1 = \mathrm{tr}(\bar{\mathbf{F}}^T\bar{\mathbf{F}})``. The function works with the full
+# 3D deformation gradient, which for plane strain has ``F_{33} = 1``.
 function Ψ(F3d::Tensor{2, 3}, Θ::Number, p_field::Number, mp::NeoHookean)
     μ_val, κ_val = mp.μ, mp.κ
     J = det(F3d)
 
-    # Isochoric deformation gradient
+    ## Isochoric deformation gradient
     F̃ = J^(-1 / 3) * F3d
     C̃ = tdot(F̃)
     Ī₁ = tr(C̃)
 
-    # ψ_iso = μ/2 (Ī₁ - 3)
+    ## ψ_iso = μ/2 (Ī₁ - 3)
     Ψiso = μ_val / 2.0 * (Ī₁ - 3.0)
-    # U(Θ) = κ/4 (Θ² - 1 - 2 ln Θ)
+    ## U(Θ) = κ/4 (Θ² - 1 - 2 ln Θ)
     Ψvol = κ_val / 4.0 * (Θ^2 - 1.0 - 2.0 * log(Θ))
-    # p(J - Θ)
+    ## p(J - Θ)
     Ψcoup = p_field * (J - Θ)
 
     return Ψiso + Ψvol + Ψcoup
 end
 
-
+# ## Constitutive driver
+#
+# The first Piola-Kirchhoff stress ``\mathbf{P} = \partial\Psi/\partial\mathbf{F}`` and its tangent
+# ``\partial^2\Psi/\partial\mathbf{F}^2`` are obtained by automatic differentiation
+# (`Tensors.hessian`). The derivatives with respect to ``\Theta`` are simple enough to write by hand:
+#
+# ```math
+# \frac{\partial\Psi}{\partial\Theta} = \frac{\kappa}{2}\left(\Theta - \frac{1}{\Theta}\right) - p,
+# \qquad
+# \frac{\partial^2\Psi}{\partial\Theta^2} = \frac{\kappa}{2}\left(1 + \frac{1}{\Theta^2}\right).
+# ```
 function constitutive_driver(F3d, Θ, p_field, mp::NeoHookean)
     ∂²Ψ∂F², ∂Ψ∂F = Tensors.hessian(
         y -> Ψ(y, Θ, p_field, mp), F3d, :all
@@ -106,6 +171,25 @@ function constitutive_driver(F3d, Θ, p_field, mp::NeoHookean)
     return ∂Ψ∂F, ∂²Ψ∂F², ∂Ψ∂Θ, ∂²Ψ∂Θ²
 end
 
+# ## Element assembly
+#
+# The element residual and tangent are stored in `BlockedArray`s with blocks ``(u, p, \Theta)``.
+# At each quadrature point the 2D displacement gradient is embedded in a 3D deformation gradient
+# (plane strain). The three residual equations are
+#
+# ```math
+# \begin{aligned}
+# r_u &= \int_{\Omega_0} \nabla\delta\mathbf{u} : \frac{\partial\Psi}{\partial\mathbf{F}}\,\mathrm{d}\Omega
+#       - \int_{\Gamma_N} \delta\mathbf{u}\cdot \bar{\mathbf{t}}\,\mathrm{d}\Gamma, \\
+# r_p &= \int_{\Omega_0} \delta p\,(J - \Theta)\,\mathrm{d}\Omega, \\
+# r_\Theta &= \int_{\Omega_0} \delta\Theta\,\frac{\partial\Psi}{\partial\Theta}\,\mathrm{d}\Omega .
+# \end{aligned}
+# ```
+#
+# The ``u``-``p`` coupling block uses the linearization of the Jacobian,
+# ``\delta J = J\,\mathrm{tr}(\mathbf{F}^{-1}\nabla\delta\mathbf{u})``, and the ``p``-``\Theta``
+# coupling blocks are ``-\int \delta p\,\delta\Theta\,\mathrm{d}\Omega``. The traction
+# ``\bar{\mathbf{t}} = t\,\mathbf{t}_n`` is a dead load scaled by the pseudo-time ``t``.
 function assemble_element!(
         Ke, fe, cell, cvu, cvp, cvΘ, fv,
         mp, ue, pe, Θe, ΓN, tn, time
@@ -121,11 +205,11 @@ function assemble_element!(
     np = getnbasefunctions(cvp)
     nΘ = getnbasefunctions(cvΘ)
 
-    # ---- Volume integration ----
+    ## ---- Volume integration ----
     for qp in 1:getnquadpoints(cvu)
         dΩ = getdetJdV(cvu, qp)
 
-        # 2D gradient → 3D (plane strain: F33 = 1)
+        ## 2D gradient → 3D (plane strain: F33 = 1)
         ∇u2d = function_gradient(cvu, qp, ue)
         F_qp = Tensor{2, 3, Float64}(
             (
@@ -144,7 +228,7 @@ function assemble_element!(
         Finv = inv(F_qp)
         J = det(F_qp)
 
-        # Block 1 — u-equation
+        ## Block 1 — u-equation
         for i in 1:nu
             ∇Nᵢ2d = shape_gradient(cvu, qp, i)
             ∇Nᵢ = Tensor{2, 3, Float64}(
@@ -177,7 +261,7 @@ function assemble_element!(
             end
         end
 
-        # Block 2 — p-equation
+        ## Block 2 — p-equation
         for i in 1:np
             Nᵢᵖ = shape_value(cvp, qp, i)
             fe[BlockIndex((2,), (i,))] += Nᵢᵖ * (J - Θ̂) * dΩ
@@ -188,7 +272,7 @@ function assemble_element!(
             end
         end
 
-        # Block 3 — Θ-equation
+        ## Block 3 — Θ-equation
         for i in 1:nΘ
             NᵢΘ = shape_value(cvΘ, qp, i)
             fe[BlockIndex((3,), (i,))] += NᵢΘ * ∂Ψ∂Θ * dΩ
@@ -205,7 +289,7 @@ function assemble_element!(
         end
     end
 
-    # ---- Dead load traction on Neumann boundary ----
+    ## ---- Dead load traction on Neumann boundary ----
     tn_current = time * tn
     for facet in 1:nfacets(cell)
         if FacetIndex(cellid(cell), facet) in ΓN
@@ -222,7 +306,11 @@ function assemble_element!(
     return
 end
 
-
+# ## Global assembly
+#
+# Loop over all cells, split the cell's DOF vector into its displacement, pressure and volume parts,
+# compute the element contributions and assemble them into the global sparse tangent `K` and
+# residual `f`.
 function assemble_global!(
         K::SparseMatrixCSC, f,
         cvu, cvp, cvΘ, fv, dh, mp, w, ΓN, tn, time
@@ -254,18 +342,22 @@ function assemble_global!(
     return
 end
 
-# ============================================================
-# Post-processing storage
-# ============================================================
+# ## Problem definition for FESolvers.jl
+#
+# FESolvers.jl separates the *solver* (time stepping and Newton iterations) from the *problem*
+# (assembly, boundary conditions, storage). The user defines a problem type and overloads a few
+# interface functions for it. Here the problem is split into three parts:
+#
+# - a post-processing container that stores the converged solution and time of each step,
+# - a model definition holding the immutable data (DofHandler, constraints, material, traction),
+# - a buffer holding everything that changes during the solve (FE values, tangent matrix,
+#   residual, unknowns and the current time).
 mutable struct CookPost
     solutions::Vector{Vector{Float64}}
     times::Vector{Float64}
 end
 CookPost() = CookPost(Vector{Float64}[], Float64[])
 
-# ============================================================
-# Model definition
-# ============================================================
 struct CookModel{DH, CH, FS}
     dh::DH
     ch::CH
@@ -274,9 +366,6 @@ struct CookModel{DH, CH, FS}
     tn::Ferrite.Vec{2, Float64}
 end
 
-# ============================================================
-# Buffer
-# ============================================================
 struct CookBuffer{CVU, CVP, CVΘ, FV, KT, T}
     cvu::CVU
     cvp::CVP
@@ -288,6 +377,9 @@ struct CookBuffer{CVU, CVP, CVΘ, FV, KT, T}
     time::Vector{T}
 end
 
+# The buffer allocates the sparse tangent with the correct sparsity pattern and zero vectors for
+# residual and unknowns. The volume variable ``\Theta`` is initialized to 1 (undeformed state,
+# ``J = 1``); starting from ``\Theta = 0`` would make ``\ln\Theta`` undefined.
 function build_buffer(model::CookModel)
     cvu, cvp, cvΘ, fv = create_values()
     K = allocate_matrix(model.dh)
@@ -295,7 +387,7 @@ function build_buffer(model::CookModel)
     r = zeros(nd)
     u = zeros(nd)
 
-    # Initialize Θ DOFs to 1.0
+    ## Initialize Θ DOFs to 1.0
     Θ_dof_range = dof_range(model.dh, :Θ)
     for cell in CellIterator(model.dh)
         gdofs = celldofs(cell)
@@ -307,7 +399,6 @@ function build_buffer(model::CookModel)
     return CookBuffer(cvu, cvp, cvΘ, fv, K, r, u, [0.0])
 end
 
-
 struct CookProblem{PD, PB, PP}
     def::PD
     buf::PB
@@ -318,16 +409,28 @@ function build_problem(def::CookModel)
     return CookProblem(def, build_buffer(def), CookPost())
 end
 
+# ### FESolvers interface functions
+#
+# The solver accesses the unknowns ``\mathbf{x}``, residual ``\mathbf{r}`` and Jacobian
+# ``\mathbf{K}`` through `getunknowns`, `getresidual` and `getjacobian`.
 FESolvers.getunknowns(p::CookProblem) = p.buf.u
 FESolvers.getresidual(p::CookProblem) = p.buf.r
 FESolvers.getjacobian(p::CookProblem) = p.buf.K
 
+# `update_to_next_step!` is called at the start of every time step: it stores the new time,
+# evaluates the Dirichlet conditions at that time and writes the prescribed values into the
+# unknowns.
 function FESolvers.update_to_next_step!(p::CookProblem, time)
     p.buf.time .= time
     Ferrite.update!(p.def.ch, time)
     return apply!(p.buf.u, p.def.ch)
 end
 
+# `update_problem!` is called by the Newton solver with the increment ``\Delta\mathbf{u}``
+# (or `nothing` on the first call of a step). The increment is zeroed at constrained DOFs,
+# added to the unknowns, and then the tangent and residual are reassembled; `apply_zero!`
+# imposes homogeneous constraints on the linear system since the prescribed values are
+# already contained in `u`.
 function FESolvers.update_problem!(p::CookProblem, Δu, _)
     if !isnothing(Δu)
         apply_zero!(Δu, p.def.ch)
@@ -342,10 +445,13 @@ function FESolvers.update_problem!(p::CookProblem, Δu, _)
     return apply_zero!(p.buf.K, p.buf.r, p.def.ch)
 end
 
+# Convergence is measured as the norm of the residual restricted to the free DOFs.
 function FESolvers.calculate_convergence_measure(p::CookProblem, args...)
     return norm(FESolvers.getresidual(p)[free_dofs(p.def.ch)])
 end
 
+# `postprocess!` is called once for the initial state and after every converged step; here it
+# stores a copy of the solution and the current time. `handle_converged!` needs no action.
 function FESolvers.postprocess!(p::CookProblem, solver)
     push!(p.post.solutions, copy(p.buf.u))
     push!(p.post.times, p.buf.time[1])
@@ -354,6 +460,12 @@ end
 
 FESolvers.handle_converged!(::CookProblem) = nothing
 
+# ## Set up and solve
+#
+# The traction vector ``\mathbf{t}_n = (0, 24)`` N/mm² acts on the right edge. The
+# `QuasiStaticSolver` combines a `NewtonSolver` (tolerance ``10^{-6}`` on the residual norm, at
+# most 30 iterations) with a `FixedTimeStepper` taking 10 steps of ``\Delta t = 0.1``, so the
+# load is ramped from 0 to its full value at ``t = 1``.
 mp = NeoHookean(μ, κ)
 
 dh = create_dofhandler(grid)
@@ -372,8 +484,12 @@ solver = QuasiStaticSolver(
 
 solve_problem!(problem, solver)
 
-# Extract tip displacement at point A (48, 60)
-
+# ## Tip displacement at point A
+#
+# To find the global DOFs of the node at point A, a temporary `ConstraintHandler` is built on that
+# node set; its `prescribed_dofs` are exactly the two displacement DOFs of the node. The
+# displacement history at point A is then read from the stored solutions. For the Cook's membrane
+# benchmark the vertical tip displacement ``u_2`` is the usual quantity of interest.
 dh_post = create_dofhandler(grid)
 
 ch_A = ConstraintHandler(dh_post)
@@ -397,6 +513,11 @@ for step in 1:numSteps
 end
 println("\nFinal tip vertical displacement u₂ = ", u2_A[end])
 
+# ## Post-processing
+#
+# The Ferrite grid is converted to Comodo faces and vertices for plotting. `extract_solution`
+# interpolates the displacement field to the grid nodes for every stored step and returns the
+# nodal displacement vectors, their magnitudes, and the maximum magnitude per step.
 F, V = FerriteToComodo(grid)
 
 function extract_solution(prob, grid)
@@ -427,19 +548,25 @@ numSteps = length(problem.post.times)
 numInc = length(UT)          # 11 steps: 0 → 10
 scale = 1.0
 
-# Convert V to 2D points
+# The deformed configurations are obtained by adding the (scaled) nodal displacements to the
+# undeformed coordinates. The plot limits are taken over all steps so the view stays fixed.
+
+## Convert V to 2D points
 VV = [Point{2, Float64}(e[1], e[2]) for e in V]
 
-# Use all steps (1-based indexing in Julia)
+## Use all steps (1-based indexing in Julia)
 VT = [VV .+ scale .* UT[i] for i in 1:numInc]
 
-# Slider from 0 → numInc-1
+## Slider from 0 → numInc-1
 incRange = 0:(numInc - 1)
 
 min_p = minp([minp(VT[i]) for i in 1:numInc])
 max_p = maxp([maxp(VT[i]) for i in 1:numInc])
 
-# === Visualization setup ===
+# ## Visualization
+#
+# The deformed mesh is drawn coloured by displacement magnitude. A slider selects the load step
+# (0 = undeformed) and updates the mesh coordinates, colours and title interactively.
 fig_disp = Figure(size = (800, 800))
 stepStart = 1
 ax3 = Axis(fig_disp[1, 1], title = "Step: $stepStart")
@@ -447,7 +574,7 @@ ax3 = Axis(fig_disp[1, 1], title = "Step: $stepStart")
 xlims!(ax3, min_p[1], max_p[1])
 ylims!(ax3, min_p[2], max_p[2])
 
-# Initial mesh (step 0)
+## Initial mesh (step 0)
 hp = poly!(
     ax3, GeometryBasics.Mesh(VT[stepStart + 1], F),
     strokewidth = 2,
